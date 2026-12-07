@@ -30,6 +30,17 @@ class SetupTests(unittest.TestCase):
         return {"id": "a" * 32, "action": "start", "state": "running", "pid": pid,
                 "owner_token": token, "created_at": "2026-10-06T00:00:00Z", "config": {}}
 
+    def test_standalone_cli_lifecycle_change_drops_cached_session(self):
+        cache = self.manager.state_dir / "session.json"
+        for action, ok, kept in (("start", True, False), ("stop", True, False), ("configure", True, False),
+                                 ("status", True, True), ("start", False, True)):
+            with self.subTest(action=action, ok=ok):
+                cache.write_text('{"url": "http://127.0.0.1:18100", "session_id": "expired"}')
+                argv = ["wda_setup.py", "--state-dir", str(self.manager.state_dir), action]
+                with patch.object(sys, "argv", argv),                      patch.object(wda_setup.SetupManager, "setup", return_value={"ok": ok}),                      patch("sys.stdout", new_callable=io.StringIO):
+                    wda_setup.main()
+                self.assertEqual(cache.exists(), kept)
+
     def test_start_waits_for_service_without_creating_another_job(self):
         job = {"id": "a" * 32, "action": "start", "state": "running"}
         queued = {"ok": True, "job_id": job["id"], "job": job}

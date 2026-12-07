@@ -891,6 +891,23 @@ def _worker(state_dir, job_id, owner_token, base_url):
     return 0 if job["state"] == "succeeded" else 1
 
 
+def invalidate_session_cache(state_dir: Path):
+    """Drop the phone Runtime's cached WDA session after a runner lifecycle change.
+
+    pua_setup does this through the Runtime; the standalone CLI must do the same,
+    or the next READY adopts a session ID the restarted runner no longer knows.
+    Takes the Runtime's operation lock so it never races a running phone operation.
+    """
+    lock_path = state_dir / "operation.lock"
+    with lock_path.open("a") as lock:
+        lock_path.chmod(0o600)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            (state_dir / "session.json").unlink(missing_ok=True)
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Manage pinned WDA without arbitrary shell commands.")
     parser.add_argument("--state-dir", type=Path)
@@ -910,6 +927,8 @@ def main():
     manager = SetupManager(args.state_dir, args.base_url)
     kwargs = {key: getattr(args, key) for key in ("udid", "team_id", "bundle_id", "source_dir", "local_port", "device_port", "job_id") if getattr(args, key) is not None}
     result = manager.doctor() if args.action == "doctor" else manager.setup(args.action, **kwargs)
+    if result.get("ok") and args.action in ("start", "stop", "configure"):
+        invalidate_session_cache(manager.state_dir)
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0 if result.get("ok") else 1
 
