@@ -49,7 +49,7 @@ def stale(message,reason,scope="page",**details):
 
 
 def finite(value, name, low=0, high=10000):
-    if isinstance(value, bool) or not isinstance(value, (int,float)) or not math.isfinite(value) or not low <= value <= high:
+    if isinstance(value, bool) or not isinstance(value, (int,float)) or not low <= value <= high or (isinstance(value, float) and not math.isfinite(value)):
         fail("invalid_argument", f"{name} must be a finite number in [{low}, {high}].")
     return value
 
@@ -492,7 +492,7 @@ class PhoneController:
             rect=self.element_rect(element)
             return rect["width"]>0 and rect["height"]>0 and 0<=rect["x"]+rect["width"]/2<viewport["width"] and 0<=rect["y"]+rect["height"]/2<viewport["height"]
         matches,complete=found["matches"],found["complete"]
-        recovery={"replay_action":False,"next_step":"Tap the intended candidate's tap point with x/y, or repeat the call with selector.index. Nothing was sent to the phone."}
+        recovery={"replay_action":False,"next_step":"Inspect the candidates and identify the intended target. This step sent no gesture."}
         candidates=[element for element in found["elements"] if on_screen(element)]
         if not candidates and complete:
             fail("offscreen_target","Several elements match, but none is inside the viewport. Scroll the intended one into view and observe again.",action_executed=False,matches=matches,
@@ -513,10 +513,10 @@ class PhoneController:
                 if self.element_hittable(element):
                     self.last_target={"matches":matches,"chosen":"innermost_of_nested_matches","index":element["index"]}
                     return element
-            fail("occluded_target","The matching elements are nested at one place and none is reported hittable; no tap was sent. If the screen shows the target uncovered, tap its tap point with x/y; if something covers it, deal with that first.",action_executed=False,matches=matches,
+            fail("occluded_target","The nested matches are all reported as unhittable. This step sent no gesture.",action_executed=False,matches=matches,
                  candidates=[self.describe(element) for element in ordered],viewport=viewport,recovery={"use":"coordinates","next_tool":"pua_tap","replay_action":False})
         for element in listed:self.element_hittable(element)
-        fail("ambiguous_target","Several separate elements match. Tap the intended candidate's tap point with x/y, or choose it by selector.index.",action_executed=False,matches=matches,
+        fail("ambiguous_target","Several separate elements match. This step sent no gesture.",action_executed=False,matches=matches,
              candidates=[self.describe(element) for element in listed],candidates_truncated=not complete or len(listed)<len(candidates),recovery=recovery)
 
     def resolve(self,selector,editable=False,found=None):
@@ -535,7 +535,7 @@ class PhoneController:
             fail("offscreen_target","Target center is outside the viewport. Scroll the actual list into view, observe again and re-find the target; a stopped batch has not completed its failed step.",action_executed=False,target_rect=rect,viewport=viewport,recovery={"next_tool":"pua_observe","next_arguments":{"mode":"both"},"replay_action":False})
         path="/element/"+quote(element["element_id"],safe="")
         if not self.element_hittable(element):
-            fail("occluded_target","Target was found but is not reported hittable; no tap was sent, so nothing on the phone changed. If the screen shows the target uncovered, tap tap_point with x/y; if an overlay, picker or fixed header covers it, deal with that first.",action_executed=False,target_rect=rect,tap_point={"x":round(cx),"y":round(cy)},viewport=viewport,recovery={"use":"coordinates","next_tool":"pua_tap","next_arguments":{"x":round(cx),"y":round(cy)},"replay_action":False})
+            fail("occluded_target","The target is reported as unhittable. This step sent no gesture.",action_executed=False,target_rect=rect,tap_point={"x":round(cx),"y":round(cy)},viewport=viewport,recovery={"use":"coordinates","next_tool":"pua_tap","next_arguments":{"x":round(cx),"y":round(cy)},"replay_action":False})
         if editable:
             if "type" not in element:element["type"]=self.client.session("GET",path+"/attribute/type")
             if element["type"] not in EDITABLE:
@@ -999,15 +999,22 @@ class PhoneController:
             if not isinstance(step,dict) or set(step)-{"op","args"} or step.get("op") not in allowed or not isinstance(step.get("args",{}),dict):
                 fail("invalid_argument","Each batch step needs a supported op and args object.")
         results=[]
-        # One call stays inside the host's tool timeout: later steps are handed back, never dropped silently.
+        # Stop between steps at the soft budget. A running WDA action can finish later.
         self._deadline=time.monotonic()+self.call_budget
         try:
             for index,step in enumerate(steps):
-                if index and time.monotonic()>=self._deadline:
-                    return {"completed_steps":len(results),"stopped_at":index,"stop_reason":"time_budget","results":results,"complete":False,
-                            "next_step":"Send the steps from stopped_at onward in a new call. Completed steps were executed and must not be repeated."}
+                op = step["op"]
+                args = step.get("args", {})
                 try:
-                    result=allowed[step["op"]](**step.get("args",{}))
+                    if index:
+                        hold_seconds = 0
+                        if op == "long_press":
+                            hold_seconds = finite(args.get("duration", LONG_PRESS_DURATION), "duration", *LONG_PRESS_RANGE)
+                        remaining = self._deadline - time.monotonic()
+                        if remaining <= 0 or remaining < hold_seconds:
+                            return {"completed_steps":len(results),"stopped_at":index,"stop_reason":"time_budget","results":results,"complete":False,
+                                    "next_step":"Send the steps from stopped_at onward in a new call. Completed steps were executed and must not be repeated."}
+                    result=allowed[op](**args)
                     if result.get("input_complete") is False:
                         return {"completed_steps":len(results),"stopped_at":index,"stop_reason":"input_continues","results":results+[result],"complete":False,
                                 "next_step":"Call pua_type_text with the returned continue_token until input_complete, then send the steps after stopped_at."}

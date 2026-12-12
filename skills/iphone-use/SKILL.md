@@ -92,7 +92,7 @@ for (const block of result.content ?? []) {
 
 ## 连贯执行与列表采集
 
-用 `pua_batch` 合并已知短路径，最多 20 步；常规 tap、launch、Home、输入和滚动无需 expect，普通 `verified=false` 不阻断后续步骤。可以在计划末尾放一次 observe，或只在下一步需要信息的位置观察。明确错误、不确定动作或未验收的 submit 会停止；长文本未输完（`stop_reason="input_continues"`）或达到单次调用时间预算（`"time_budget"`）也会停止。按 completed_steps / stopped_at 和每步结果继续剩余步骤，不重放整个批次。未知页面、认证及动态弹窗需要新信息时再分段，不把未授权发送混入导航。
+用 `pua_batch` 合并已知短路径，最多 20 步；常规 tap、launch、Home、输入和滚动无需 expect，普通 `verified=false` 不阻断后续步骤。可以在计划末尾放一次 observe，或只在下一步需要信息的位置观察。按 `stop_reason` 决定怎样续做。`time_budget` 从 `stopped_at` 继续，`input_continues` 按 `continue_token` 续传。发生错误时先检查 `action_executed` 和 `uncertain`，动作已执行或结果不确定时先查看实际状态，再处理剩余步骤。未验收的 submit 先核查结果。未知页面、认证及动态弹窗需要新信息时再分段。
 
 寻找未知位置的记录时，不预先把多次同方向 swipe 塞进 batch。先滑一步并读取下一步需要的页面；树截断看不见末尾或页面没有进展时取截图，再判断是否继续。已知短路径仍可合并，任务范围或列表末尾已出现就停止滚动。
 

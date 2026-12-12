@@ -464,7 +464,7 @@ class ProtocolTests(unittest.TestCase):
 
     def test_invalid_long_press_duration_rejects_entire_batch(self):
         runtime, client = self.runtime()
-        for duration in (False, float("inf"), float("nan"), 0, 5.01):
+        for duration in (False, float("inf"), float("nan"), 0, 5.01, 10**309):
             steps = [
                 {"op": "tap", "args": {"x": 10, "y": 200}},
                 {"op": "long_press", "args": {"x": 10, "y": 200, "duration": duration}},
@@ -473,6 +473,31 @@ class ProtocolTests(unittest.TestCase):
                 runtime.call("pua_batch", {"steps": steps})
             self.assertEqual(caught.exception.code, "invalid_argument")
             self.assertEqual(client.calls, [])
+
+    def test_stdio_rejects_an_oversized_long_press_duration_as_invalid(self):
+        reply, = self.exchange([{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+            "name": "pua_long_press", "arguments": {"x": 10, "y": 200, "duration": 10**309},
+        }}])
+        self.assertTrue(reply["result"]["isError"])
+        error = payload(reply["result"])["error"]
+        self.assertEqual(error["code"], "invalid_argument")
+        self.assertFalse(error["uncertain"])
+
+    def test_ambiguous_long_press_error_and_recovery_agree(self):
+        runtime, client = self.runtime()
+        client.elements.append({**client.elements[0], "id": "second", "rect": {
+            "x": 70, "y": 350, "width": 250, "height": 44,
+        }})
+        with self.assertRaises(WDAError) as caught:
+            runtime.call("pua_long_press", {"selector": {"label": "Target"}, "duration": 1.25})
+        error = payload(result_content({"error": caught.exception.as_dict()}))["error"]
+        self.assertEqual(error["code"], "ambiguous_target")
+        self.assertNotIn("tap", error["message"].lower())
+        self.assertFalse(error["action_executed"])
+        self.assertEqual(len(error["candidates"]), 2)
+        self.assertEqual(error["recovery"]["next_tool"], "pua_long_press")
+        self.assertIn("duration=1.25", error["recovery"]["next_step"])
+        self.assertEqual(client.actions(), [])
 
     def test_batch_long_press_recovery_preserves_the_gesture_and_duration(self):
         runtime, client = self.runtime()
@@ -485,7 +510,12 @@ class ProtocolTests(unittest.TestCase):
         result = runtime.call("pua_batch", {"steps": steps})
         self.assertEqual((result["completed_steps"], result["stopped_at"]), (1, 1))
         self.assertEqual(result["stop_reason"], "occluded_target")
-        recovery = result["error"]["recovery"]
+        error = result["error"]
+        self.assertTrue(result["results"][0]["action_executed"])
+        self.assertFalse(error["action_executed"])
+        self.assertIn("This step sent no gesture", error["message"])
+        self.assertNotIn("tap", error["message"].lower())
+        recovery = error["recovery"]
         self.assertEqual(recovery["next_tool"], "pua_long_press")
         self.assertIn("duration=1.25", recovery["next_step"])
         self.assertIn("image", result["error"]["observation"])

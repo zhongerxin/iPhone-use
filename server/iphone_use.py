@@ -120,7 +120,7 @@ DESCRIPTIONS={
  "screenshot":"Take an iOS system screenshot into iPhone Photos; find it there or in the app's photo picker. Never replay an uncertain capture.",
  "launch_app":"Activate once using a resolved bundle ID, optimistically by default. verify=true polls foreground up to five seconds; expect checks the intended page. Request observation for the next decision. Never blindly replay uncertain activation.",
  "wait":"Bounded semantic presence polling for expected target. Presence is a UI postcondition, not proof of business correctness.",
- "batch":"Up to 20 known steps in one model round trip. Routine unverified actions continue optimistically with intermediate observe=none. Stops on actual error, failed explicit check, uncertainty, submission without an explicit result expectation, unfinished long input (input_continues) or the per-call time budget (time_budget); continue from stopped_at without repeating completed steps. Observe the last step when the next decision needs page context.",
+ "batch":"Run up to 20 known steps. Stops on error, uncertainty, unverified submission, unfinished input or the time budget. Resume from stopped_at for time_budget. On error, check action_executed and uncertain before retrying the step. Never repeat completed steps. Observe only when the next decision needs the page.",
  "scroll_find":"Find a hittable target with at most one swipe. Ambiguity/occlusion stops immediately; an unresolved post-scroll query returns a screenshot. Inspect the end, region and overlays before deciding whether to swipe again; do not blindly repeat or raise the budget.",
  "collect_list":"Collect/deduplicate accessibility rows over bounded pages. Returns evidence and explicit coverage limits; always requires reconciliation before declaring business completeness.",
  "metrics":"In-process totals without text, app data or images: PUA HTTP time and bytes, tool time, response bytes per tool, and the wait between each response and the next tool request (host, model and user time). reset=true starts a new window."
@@ -218,7 +218,9 @@ def validate(value,schema,path="arguments"):
         if matches!=1:raise WDAError("invalid_argument",f"{path} must match exactly one allowed operation schema.")
         return
     kind=schema.get("type")
-    valid={"object":lambda:isinstance(value,dict),"array":lambda:isinstance(value,list),"string":lambda:isinstance(value,str),"boolean":lambda:isinstance(value,bool),"number":lambda:not isinstance(value,bool) and isinstance(value,(int,float)) and math.isfinite(value),"integer":lambda:not isinstance(value,bool) and isinstance(value,int)}
+    valid={"object":lambda:isinstance(value,dict),"array":lambda:isinstance(value,list),"string":lambda:isinstance(value,str),"boolean":lambda:isinstance(value,bool),
+           "number":lambda:not isinstance(value,bool) and (isinstance(value,int) or isinstance(value,float) and math.isfinite(value)),
+           "integer":lambda:not isinstance(value,bool) and isinstance(value,int)}
     if kind and not valid[kind]():raise WDAError("invalid_argument",f"{path} must be {kind}.")
     if "const" in schema and value!=schema["const"]:raise WDAError("invalid_argument",f"Invalid {path} operation.")
     if "enum" in schema and value not in schema["enum"]:raise WDAError("invalid_argument",f"Invalid {path} option.")

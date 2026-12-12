@@ -432,6 +432,35 @@ class LongInputTests(PhoneCase):
         self.assertTrue(result["complete"])
         self.assertNotIn("stop_reason", result)
 
+    def test_batch_defers_long_press_when_the_hold_exceeds_time_remaining(self):
+        clock = 0
+        session = self.client.session
+
+        def timed_session(method, path, payload=None, timeout=None):
+            nonlocal clock
+            result = session(method, path, payload, timeout=timeout)
+            if path == "/wda/tap":
+                clock += 89
+            elif path == "/wda/touchAndHold":
+                clock += payload["duration"]
+            return result
+
+        steps = [
+            {"op": "tap", "args": {"x": 10, "y": 200}},
+            {"op": "long_press", "args": {"x": 20, "y": 200, "duration": 5}},
+        ]
+        self.phone.call_budget = 90
+        with patch("wda_controller.time.monotonic", side_effect=lambda: clock), patch.object(self.client, "session", side_effect=timed_session):
+            result = self.phone.batch(steps)
+            self.assertEqual((result["stop_reason"], result["stopped_at"], result["completed_steps"]), ("time_budget", 1, 1))
+            self.assertTrue(result["results"][0]["action_executed"])
+            self.assertEqual(clock, 89)
+            self.assertEqual([path for _, path, _ in self.client.actions()], ["/wda/tap"])
+            resumed = self.phone.batch(steps[result["stopped_at"]:])
+        self.assertTrue(resumed["complete"])
+        self.assertEqual(clock, 94)
+        self.assertEqual([path for _, path, _ in self.client.actions()], ["/wda/tap", "/wda/touchAndHold"])
+
     def test_runtime_accepts_exactly_one_form_before_any_phone_request(self):
         with tempfile.TemporaryDirectory() as directory:
             runtime = Runtime(directory)

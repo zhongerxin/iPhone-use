@@ -179,6 +179,8 @@ class ClientTests(unittest.TestCase):
                     self.assertIsNone(client.connection)
                     self.assertEqual(len(requests), before + 1)
                     self.assertEqual(requests[-1][:2], ("POST", f"/session/existing{route}"))
+                    redacted = route.replace("/element/target/", "/element/:id/")
+                    self.assertEqual(client.records[-1]["endpoint"], f"/session/:id{redacted}")
 
     def test_read_timeout_is_not_replayed_and_a_later_read_can_recover(self):
         def respond(method, path, body, requests):
