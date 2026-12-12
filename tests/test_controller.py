@@ -157,6 +157,8 @@ class FakeWDA:
             if self.focused is not None and text != "\n" and self.input_override is None:
                 self.focused["value"] += text
             return None
+        if path == "/wda/touchAndHold" or path.startswith("/wda/element/") and path.endswith("/touchAndHold"):
+            return None
         if path in ("/wda/tap", "/wda/pressButton", "/wda/performIoHidEvent", "/actions"):
             return None
         if path == "/appium/settings":

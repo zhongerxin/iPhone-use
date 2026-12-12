@@ -18,7 +18,7 @@ import tempfile
 import threading
 import time
 from wda_client import WDAClient, WDAError
-from wda_controller import CALL_BUDGET, DEFAULT_MAX_NODES, PhoneController, TYPING_FREQUENCY
+from wda_controller import CALL_BUDGET, DEFAULT_MAX_NODES, LONG_PRESS_DURATION, LONG_PRESS_RANGE, PhoneController, TYPING_FREQUENCY
 from wda_setup import SetupManager, state_directory
 from wda_apps import AppCatalog
 from wda_screen import ScreenHub
@@ -69,7 +69,7 @@ SEL["minProperties"]=1
 OBS=string("Post-action output, default none. Use tree/both when the next decision needs the resulting page; screenshot returns an image. This is next-step context, not proof of this action; expect/verify control verification.",enum=["none","tree","screenshot","both"])
 OBS["default"]="none"
 EXPECT={"expect":SEL,"observe":OBS}
-VERIFY={"type":"boolean","default":False,"description":"Opt in to this operation's result check. Default false executes once and defers checking to the next required observation or final key checkpoint. Never blindly replay an uncertain mutation."}
+VERIFY={"type":"boolean","default":False,"description":"Opt in to checking the action result."}
 REGION=obj({k:num(0 if k in ("x","y") else 1,10000) for k in ("x","y","width","height")},("x","y","width","height"))
 REGION["description"]="Scroll rectangle in iPhone points, not screenshot pixels. observation_id is optional. Omit region for the central area, or use the actual list bounds. With verify=true, the region must fit current viewport and native modal bounds."
 SCHEMAS={
@@ -78,6 +78,9 @@ SCHEMAS={
      "snapshot_max_children":{**num(1,500,"integer"),"description":"Native per-parent child cap. May omit visible rows; tree/both only."}}),
  "find":obj({"selector":SEL,"limit":num(1,30,"integer")},("selector",)),
  "tap":obj({"selector":SEL,"x":num(0,10000),"y":num(0,10000),"observation_id":string("Optional ID from this Runtime. Checks app/viewport context, not whole-page pixel equality or age."),**EXPECT}),
+ "long_press":obj({"selector":SEL,"x":num(0,10000),"y":num(0,10000),
+                   "duration":{**num(*LONG_PRESS_RANGE),"default":LONG_PRESS_DURATION,"description":"Hold duration in seconds."},
+                   "observation_id":string("Optional app and viewport context for coordinates."),**EXPECT}),
  "swipe":obj({"direction":string("Finger movement; up usually reveals later rows. Default up.",enum=["up","down","left","right"]),"region":REGION,"observation_id":string("Optional ID from this Runtime; checks app/viewport context, not numeric/carousel text changes or age."),"expect":SEL,"verify":{**VERIFY,"description":"False: one gesture, no XML checks. True: check anchor movement once; failure returns a screenshot before another action. Numeric refresh is not progress."},"max_attempts":{**num(1,2,"integer"),"default":1,"description":"Legacy limit; even 2 stops after the first unproven gesture for screenshot inspection."},"observe":OBS}),
  "type_text":obj({"selector":SEL,"text":string("Full text to enter. Required with selector unless continue_token is given.",max_length=10000),"allow_newlines":BOOL,"submit":BOOL,"replace":BOOL,"verify":{**VERIFY,"description":"Default false enters the full intended text once without value readback. True checks exact value and stops before submit on mismatch. Secure fields require user takeover."},**EXPECT,"continue_token":string("Token from a result with input_complete=false. Pass it alone to type the rest of that text with its original options.",max_length=64)}),
  "press_button":obj({"name":string(enum=["home","volumeup","volumedown"]),"verify":VERIFY,**EXPECT},("name",)),
@@ -87,12 +90,12 @@ SCHEMAS={
  "scroll_find":obj({"selector":SEL,"direction":string("Finger movement; up usually reveals later rows.",enum=["up","down","left","right"]),"max_swipes":{**num(0,10,"integer"),"default":1,"description":"0 only queries; positive legacy limits allow at most one swipe, then an unresolved target returns a screenshot for the next decision."}},("selector",)),
  "collect_list":obj({"row_type":string(),"max_pages":num(1,10,"integer"),"end_selector":SEL}),
  "apps":obj({"query":string(max_length=100),"country":string(max_length=2),"source":string(enum=["auto","catalog","installed","apple"]),"limit":num(1,30,"integer")},("query",)),
- "doctor":obj({}),"ready":obj({"screenshot":{"type":"boolean","default":True,"description":"Also verify screenshot; false retains status/session/source/viewport/unlock checks."},"recover":{"type":"boolean","default":True,"description":"Normal task startup: omit or set true, so a persistent local.pid/XCTest fault can queue one bounded restart of a proven owned PUA. Use false only for an explicitly requested diagnostic/no-restart check, not a routine precheck. False is respected and returns ready=false, state=recovery_required when restart is needed; queued recovery returns state=recovering. Neither state proves readiness."}}),"metrics":obj({"reset":{"type":"boolean","default":False,"description":"Return the totals, then start a new measurement window."}}),
+ "doctor":obj({}),"ready":obj({"screenshot":{"type":"boolean","default":True,"description":"Also verify screenshot; false retains status/session/source/viewport/unlock checks."},"recover":{"type":"boolean","default":True,"description":"Default true allows one owned runtime recovery. Set false for explicitly requested diagnostics or no-restart checks."}}),"metrics":obj({"reset":{"type":"boolean","default":False,"description":"Return the totals, then start a new measurement window."}}),
  "setup":obj({"action":string(enum=["discover","fetch","configure","build","start","stop","status"]),"udid":string(),"team_id":string(),"bundle_id":string(),"source_dir":string(max_length=4096),"local_port":num(1024,65535,"integer"),"device_port":num(1024,65535,"integer"),"job_id":string(),"wait_seconds":{**num(0,30),"description":"Bounded wait for this job: start defaults to 20 seconds, status to 0. Use status with job_id and 20 to await an active start/recovery. Timeout keeps the job running; do not start again."}},("action",))
 }
 # Each batch operation carries the same closed argument schema as its standalone tool.
-BATCH_OPS=["tap","swipe","type_text","launch_app","press_button","wait","observe","scroll_find"]
-SCHEMAS["batch"]=obj({"steps":{"type":"array","minItems":1,"maxItems":20,"items":{"oneOf":[obj({"op":{"type":"string","const":op},"args":SCHEMAS[op]},("op","args")) for op in BATCH_OPS]}}},("steps",))
+BATCH_OPS=["tap","long_press","swipe","type_text","launch_app","press_button","wait","observe","scroll_find"]
+SCHEMAS["batch"]=obj({"steps":{"type":"array","minItems":1,"maxItems":20,"items":{"oneOf":[obj({"op":{"const":op},"args":SCHEMAS[op]},("op","args")) for op in BATCH_OPS]}}},("steps",))
 SCHEMAS["ready"]["examples"]=[{"recover":True,"screenshot":False}]
 SCHEMAS["screen"]=obj({"action":string("Default open displays the live iPhone sidebar. Pause before password/Face ID takeover; resume only after the user confirms completion.",enum=["open","pause","resume"])})
 SCHEMAS["screen_frame"]=obj({"after_seq":num(0,9007199254740991,"integer"),"last_event_id":num(0,9007199254740991,"integer")})
@@ -110,6 +113,7 @@ DESCRIPTIONS={
  "observe":"Fresh phone tree/screenshot, point viewport and contextual observation_id. Nodes are not proven hittable. Native snapshot limits are opt-in and incomplete, not visible-only. Image pixels x image.pixel_to_point = iPhone points.",
  "find":"Query selector fields or a PUA predicate directly without a whole tree. Returns matches in tree order with index, type, texts and rect; this tool's selector documents the fields every selector accepts.",
  "tap":"Tap the element a selector resolves to after on-screen and hittable checks, or tap point coordinates with optional contextual observation_id. If the selector fails, the error returns a screenshot and tap points: tap by x/y in the next call instead of trying other selectors. Executes once optimistically; expect opts into a postcondition. Request tree/both if the next decision needs the new page.",
+ "long_press":"Press and hold a selector target or iPhone point coordinates once. Duration is in seconds, default 0.8. Use observe for the resulting menu or expect for a postcondition.",
  "swipe":"One gesture; default verify=false/observe=none skips XML checks. verify=true checks geometry once; failure returns a screenshot even with none/tree, without another gesture. Inspect it before acting; no progress does not prove list completeness.",
  "type_text":"Enter the full intended Unicode text once into an editable nonsecure field; no test fragments. Omit selector for the focused field, including after a coordinate tap. Long input returns input_complete=false: pass only continue_token until complete; verify/submit/expect/observe run afterward. verify=true checks exact readback before submit; expect checks the page. Newlines require explicit intent; submit defaults false. Never replay uncertain input/submission.",
  "press_button":"Home uses the dedicated PUA homescreen endpoint once; default skips foreground polling. verify=true checks SpringBoard for Home, expect can check a page. Volume effects cannot be semantically verified.",
@@ -135,10 +139,9 @@ def undocumented(value):
     return value
 
 
-# Every selector has the same fields. pua_find publishes their documentation once; other
-# tools publish the same closed shape with one line pointing there.
-SEL_BRIEF={**undocumented(SEL),"description":"Selector; fields as documented on pua_find.selector."}
-OBS_BRIEF={**undocumented(OBS),"description":"Post-action output for the next decision; default none."}
+# Keep field guidance on pua_find, pua_observe and the individual action descriptions.
+SEL_BRIEF=undocumented(SEL)
+OBS_BRIEF=undocumented(OBS)
 
 
 def published_schema(name):
@@ -163,15 +166,27 @@ def published_schema(name):
             for item in value:count(item)
     count(source)
     shared={key for key,uses in counts.items() if uses>1}
+    # The batch repeats these plain argument schemas across several operations.
+    batch_definitions={
+        "t":string(),
+        "p":num(0,10000),
+        "d":string(enum=["up","down","left","right"]),
+        "v":undocumented(VERIFY),
+    } if brief else {}
     def publish(value):
         if value==SEL:return {"$ref":"#/$defs/"+refs["selector"]} if "selector" in shared else (undocumented(SEL) if brief else SEL_BRIEF)
         if value==OBS:return {"$ref":"#/$defs/"+refs["observe"]} if "observe" in shared else (undocumented(OBS) if brief else OBS_BRIEF)
-        if isinstance(value,dict):return {k:publish(v) for k,v in value.items() if not (brief and k in ("description","examples"))}
+        if isinstance(value,dict):
+            fields={k:v for k,v in value.items() if not (brief and k in ("description","examples"))}
+            for key,definition in batch_definitions.items():
+                if fields==definition:return {"$ref":"#/$defs/"+key}
+            return {k:publish(v) for k,v in fields.items()}
         if isinstance(value,list):return [publish(v) for v in value]
         return value
     schema=publish(source)
-    definitions={"selector":undocumented(SEL) if brief else SEL_BRIEF,"observe":undocumented(OBS) if brief else OBS_BRIEF}
-    if shared:schema["$defs"]={refs[key]:definitions[key] for key in sorted(shared)}
+    definitions={"selector":publish(SEL_BRIEF) if brief else SEL_BRIEF,"observe":OBS_BRIEF}
+    if shared or batch_definitions:
+        schema["$defs"]={**batch_definitions,**{refs[key]:definitions[key] for key in sorted(shared)}}
     return schema
 
 
@@ -230,11 +245,11 @@ def validate_semantics(name,args):
         if args["action"] in ("tap","drag"):required.update(("x","y","width","height"))
         if args["action"]=="drag":required.update(("to_x","to_y","duration"))
         if set(args)!=required:raise WDAError("invalid_argument","Provide exactly the fields required for this screen action.",details={"action_executed":False})
-    if name=="tap":
+    if name in ("tap","long_press"):
         semantic="selector" in args
         coords=all(k in args for k in ("x","y"))
         if semantic==coords or (semantic and any(k in args for k in ("x","y"))):
-            raise WDAError("invalid_argument","tap requires either selector or x/y; observation_id is optional.")
+            raise WDAError("invalid_argument",f"{name} requires either selector or x/y; observation_id is optional.")
     if name=="type_text":
         if "continue_token" in args:
             if len(args)!=1:raise WDAError("invalid_argument","continue_token resumes the earlier call with its own options; pass it alone.",details={"action_executed":False})
@@ -590,7 +605,7 @@ class Runtime:
                 if args.get("reset"):
                     self.client.clear_metrics();self.phone.tool_records.clear();self.responses.clear();self._replied_at=None
                 return result
-            if op in ("tap","swipe","type_text","launch_app","press_button","screenshot","batch","scroll_find","collect_list"):
+            if op in ("tap","long_press","swipe","type_text","launch_app","press_button","screenshot","batch","scroll_find","collect_list"):
                 if self.client.request("GET","/wda/locked").get("value") is not False:raise WDAError("phone_locked","Unlock the iPhone yourself before operations; observe again afterward.")
             return getattr(self.phone,op)(**args)
         except WDAError as exc:

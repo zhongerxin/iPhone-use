@@ -159,21 +159,26 @@ class ClientTests(unittest.TestCase):
             return 200, {"value": None}, 0.15, False
 
         with fake_server(respond) as (url, requests, _):
-            client = WDAClient(url, timeout=0.025)
-            self.warm_session(client, "existing")
-            try:
-                with self.assertRaises(WDAError) as caught:
-                    client.session("POST", "/wda/tap", {"x": 100, "y": 200})
-                self.assertEqual(caught.exception.code, "action_uncertain")
-                self.assertTrue(caught.exception.uncertain)
-                self.assertEqual(caught.exception.details["transport_error"], "pua_timeout")
-                self.assertEqual(caught.exception.details["recovery"]["next_tool"], "pua_observe")
-                self.assertFalse(caught.exception.details["recovery"]["replay_action"])
-                self.assertIsNone(client.connection)
-                self.assertEqual(len(requests), 1)
-                self.assertEqual(client.records[-1]["endpoint"], "/session/:id/wda/tap")
-            finally:
-                client.close()
+            for route, payload in (
+                ("/wda/tap", {"x": 100, "y": 200}),
+                ("/wda/touchAndHold", {"x": 100, "y": 200, "duration": 0.8}),
+                ("/wda/element/target/touchAndHold", {"duration": 0.8}),
+            ):
+                with self.subTest(route=route):
+                    client = WDAClient(url, timeout=0.025)
+                    self.addCleanup(client.close)
+                    self.warm_session(client, "existing")
+                    before = len(requests)
+                    with self.assertRaises(WDAError) as caught:
+                        client.session("POST", route, payload)
+                    self.assertEqual(caught.exception.code, "action_uncertain")
+                    self.assertTrue(caught.exception.uncertain)
+                    self.assertEqual(caught.exception.details["transport_error"], "pua_timeout")
+                    self.assertEqual(caught.exception.details["recovery"]["next_tool"], "pua_observe")
+                    self.assertFalse(caught.exception.details["recovery"]["replay_action"])
+                    self.assertIsNone(client.connection)
+                    self.assertEqual(len(requests), before + 1)
+                    self.assertEqual(requests[-1][:2], ("POST", f"/session/existing{route}"))
 
     def test_read_timeout_is_not_replayed_and_a_later_read_can_recover(self):
         def respond(method, path, body, requests):

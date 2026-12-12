@@ -29,6 +29,8 @@ TYPING_PIECE = 200
 CALL_BUDGET = 90
 DEFAULT_MAX_NODES = 200
 INPUT_TTL = 600
+LONG_PRESS_DURATION = 0.8
+LONG_PRESS_RANGE = (0.1, 5.0)
 # A selector that leads to no action is not retried in other spellings: the error hands back
 # the screen so the very next call can act by coordinates.
 SELECTOR_FAILURES = ("no_such_element","ambiguous_target","occluded_target","offscreen_target","not_editable","no_focused_field","search_exhausted")
@@ -432,7 +434,7 @@ class PhoneController:
         if "hittable" in element:described["hittable"]=element["hittable"]
         return described
 
-    def switch_to_coordinates(self,error,typing=False):
+    def switch_to_coordinates(self,error,typing=False,long_press_duration=None):
         """Hand abnormal UI state back with a screenshot before the model chooses another action."""
         if error.code not in VISUAL_FAILURES or error.details.get("secure_field"):
             return
@@ -460,13 +462,22 @@ class PhoneController:
             tool,step="pua_tap","Inspect the attached screenshot FIRST for a popup or wrong page. Tap the visible editable field with pua_tap x/y, then call pua_type_text with text and no selector. If a prior tap failed to focus the field, do not repeat the same point blindly; choose a new target from the current screenshot."
         else:
             tool,step="pua_tap","Inspect the attached screenshot FIRST, then tap the visible target with pua_tap x/y; a returned tap or tap_point is already in iPhone points."
+        if long_press_duration is not None and tool == "pua_tap":
+            tool = "pua_long_press"
+            step = ("Inspect the attached screenshot FIRST. If the target is visible and unobstructed, "
+                    f"use pua_long_press with x/y and duration={long_press_duration} seconds. "
+                    "A returned tap or tap_point is in iPhone points. If an overlay covers the target, handle it first.")
         recovery={**error.details.get("recovery",{}),"use":"coordinates" if error.code in SELECTOR_FAILURES else "screenshot","visual_check_required":True,"replay_action":False,
                   "next_step":step+" Image pixels x image.pixel_to_point give iPhone points. Inspect the image content, not its base64 text; through functions.exec forward image blocks with image(block), or open observation.image.path with view_image. If no screenshot is available, take one pua_observe(mode=screenshot) before acting. Do not try other selector spellings or read the tree again first."}
         recovery.pop("next_tool",None);recovery.pop("next_arguments",None)
         if tool:recovery["next_tool"]=tool
         if "image" not in error.details.get("observation",{}):
             recovery.update(next_tool="pua_observe",next_arguments={"mode":"screenshot"})
-        if recovery.get("next_tool")=="pua_tap" and not typing and error.code!="occluded_target" and "tap_point" in error.details:recovery["next_arguments"]=dict(error.details["tap_point"])
+        if recovery.get("next_tool") in ("pua_tap", "pua_long_press") and not typing and error.code != "occluded_target" and "tap_point" in error.details:
+            arguments = dict(error.details["tap_point"])
+            if long_press_duration is not None:
+                arguments["duration"] = long_press_duration
+            recovery["next_arguments"] = arguments
         error.details["recovery"]=recovery
 
     def find(self,selector,limit=10):
@@ -568,6 +579,14 @@ class PhoneController:
             result["observation"]=self.observe_after(observe,max_nodes=max_nodes)
         return result
 
+    def check_point(self, x, y, observation_id):
+        """Validate an iPhone point against the current viewport and optional context."""
+        finite(x, "x")
+        finite(y, "y")
+        viewport = self.guard(observation_id)
+        if x >= viewport["width"] or y >= viewport["height"]:
+            fail("invalid_argument", "Coordinates are outside the iPhone viewport.")
+
     @action_result
     def tap(self,selector=None,x=None,y=None,observation_id=None,expect=None,observe="none"):
         if observe not in ("none","tree","screenshot","both"):
@@ -582,14 +601,42 @@ class PhoneController:
             chosen=self.last_target
             self.post(path+"/click",{})
         else:
-            finite(x,"x");finite(y,"y")
-            viewport=self.guard(observation_id)
-            if x>=viewport["width"] or y>=viewport["height"]:
-                fail("invalid_argument","Coordinates are outside the iPhone viewport.")
+            self.check_point(x, y, observation_id)
             chosen=None
             self.post("/wda/tap",{"x":x,"y":y})
         result=self.after(expect,observe)
         if chosen:result["target"]=chosen
+        return result
+
+    @action_result
+    def long_press(self, selector=None, x=None, y=None, duration=LONG_PRESS_DURATION,
+                   observation_id=None, expect=None, observe="none"):
+        """Press a resolved element or screen point once using WDA's native long press."""
+        finite(duration, "duration", *LONG_PRESS_RANGE)
+        if observe not in ("none", "tree", "screenshot", "both"):
+            fail("invalid_argument", "Invalid observation mode.")
+        if expect:
+            predicate(expect)
+
+        target = None
+        if selector is None:
+            self.check_point(x, y, observation_id)
+            self.post("/wda/touchAndHold", {"x": x, "y": y, "duration": duration})
+        else:
+            if x is not None or y is not None:
+                fail("invalid_argument", "Choose selector or coordinates.")
+            try:
+                path = self.target(selector)
+                target = self.last_target
+                self.post(f"/wda{path}/touchAndHold", {"duration": duration})
+            except WDAError as error:
+                if not error.uncertain:
+                    self.switch_to_coordinates(error, long_press_duration=duration)
+                raise
+
+        result = self.after(expect, observe)
+        if target:
+            result["target"] = target
         return result
 
     @action_result
@@ -946,7 +993,7 @@ class PhoneController:
     def batch(self,steps):
         if not isinstance(steps,list) or not 1<=len(steps)<=20:
             fail("invalid_argument","steps must contain 1..20 operations.")
-        allowed={"tap":self.tap,"swipe":self.swipe,"type_text":self.type_text,"launch_app":self.launch_app,"press_button":self.press_button,"wait":self.wait,"observe":self.observe,"scroll_find":self.scroll_find}
+        allowed={"tap":self.tap,"long_press":self.long_press,"swipe":self.swipe,"type_text":self.type_text,"launch_app":self.launch_app,"press_button":self.press_button,"wait":self.wait,"observe":self.observe,"scroll_find":self.scroll_find}
         # Validate every step's shape before executing anything. Tool schemas validate nested arguments in the MCP layer.
         for step in steps:
             if not isinstance(step,dict) or set(step)-{"op","args"} or step.get("op") not in allowed or not isinstance(step.get("args",{}),dict):

@@ -170,6 +170,7 @@ class ToolLoadingTests(unittest.TestCase):
     def test_valid_examples_accept_the_same_fields_in_both_contracts(self):
         examples = {
             "tap": {"x": 40, "y": 80, "observe": "tree"},
+            "long_press": {"selector": {"label": "Clock"}, "duration": 1.2, "observe": "both"},
             "swipe": {"region": {"x": 0, "y": 100, "width": 300, "height": 400},
                       "verify": False, "observe": "both"},
             "type_text": {"selector": {"label_contains": "message", "type": "TextField", "index": 1},
