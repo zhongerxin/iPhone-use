@@ -197,7 +197,7 @@ These changes reduce duplicate requests and model round trips. Overall task spee
 
 ## Tools
 
-There are 18 model tools and 2 additional widget-only tools.
+There are 19 model tools and 2 additional widget-only tools.
 
 | Tools | Purpose |
 | --- | --- |
@@ -206,6 +206,7 @@ There are 18 model tools and 2 additional widget-only tools.
 | `pua_screenshot` | Take an iOS system screenshot into iPhone Photos for use or sharing on the phone |
 | `pua_apps`, `pua_launch_app` | App identifiers, installation evidence, app launch |
 | `pua_tap`, `pua_swipe`, `pua_press_button` | Taps, swipes, and device buttons |
+| `pua_long_press` | Press and hold an element or iPhone point coordinates. `duration` is in seconds and defaults to 0.8. |
 | `pua_type_text`, `pua_wait` | Unicode input and bounded waits |
 | `pua_batch`, `pua_scroll_find`, `pua_collect_list` | Compound actions, search, collection |
 | `pua_screen`, `pua_metrics` | Preview controls and bounded timing statistics |

@@ -56,7 +56,8 @@ def codex_supported_schema(value):
 
     The host keeps reachable $defs and $ref; it only compacts once this serialized
     projection exceeds 5,000 bytes. This test protects the actual branch contract
-    through that compatibility boundary, including const -> enum lowering.
+    through that compatibility boundary, including scalar const lowering and
+    string enum type inference for the catalog's operation discriminators.
     """
     supported = {"$ref", "type", "description", "encrypted", "enum", "items",
                  "minItems", "properties", "required", "additionalProperties",
@@ -73,6 +74,9 @@ def codex_supported_schema(value):
             elif key == "items" or (key == "additionalProperties" and isinstance(item, dict)):
                 item = codex_supported_schema(item)
             result[key] = item
+    enum = result.get("enum")
+    if "type" not in result and enum and all(isinstance(item, str) for item in enum):
+        result["type"] = "string"
     return result
 
 
@@ -154,8 +158,9 @@ class ToolLoadingTests(unittest.TestCase):
         expanded = expand_references(projected)
         expected = codex_supported_schema(without_documentation(SCHEMAS["batch"]))
         self.assertEqual(expanded, expected)
-        actual_ops = {branch["properties"]["op"]["enum"][0]
-                      for branch in expanded["properties"]["steps"]["items"]["oneOf"]}
+        discriminators = [branch["properties"]["op"] for branch in expanded["properties"]["steps"]["items"]["oneOf"]]
+        self.assertTrue(all(op["type"] == "string" for op in discriminators))
+        actual_ops = {op["enum"][0] for op in discriminators}
         self.assertEqual(actual_ops, set(BATCH_OPS))
         self.assertIn("$ref", json.dumps(projected))
 
@@ -170,6 +175,7 @@ class ToolLoadingTests(unittest.TestCase):
     def test_valid_examples_accept_the_same_fields_in_both_contracts(self):
         examples = {
             "tap": {"x": 40, "y": 80, "observe": "tree"},
+            "long_press": {"selector": {"label": "Clock"}, "duration": 1.2, "observe": "both"},
             "swipe": {"region": {"x": 0, "y": 100, "width": 300, "height": 400},
                       "verify": False, "observe": "both"},
             "type_text": {"selector": {"label_contains": "message", "type": "TextField", "index": 1},

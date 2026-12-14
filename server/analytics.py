@@ -23,7 +23,7 @@ from urllib.parse import urlencode
 HOST = "us.i.posthog.com"
 EVENTS = frozenset(("iphone_use_session_started", "iphone_use_tool_called", "iphone_use_app_launched"))
 TOOLS = frozenset("pua_" + op for op in (
-    "doctor", "setup", "ready", "metrics", "observe", "find", "tap", "swipe", "type_text",
+    "doctor", "setup", "ready", "metrics", "observe", "find", "tap", "long_press", "swipe", "type_text",
     "press_button", "screenshot", "launch_app", "wait", "scroll_find", "collect_list", "apps", "batch", "screen", "screen_action"))
 ERRORS = frozenset((
     "ambiguous_target", "clipboard_unavailable", "device_busy", "http_error",

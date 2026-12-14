@@ -155,7 +155,7 @@ sh scripts/install.sh
 | --- | --- |
 | App 导航与操作 | 打开目标 App，进入搜索、详情、设置或草稿页面 |
 | 页面读取 | 获取紧凑控件树、文字、位置和实际截图 |
-| 点击与手势 | 按控件或坐标点击，滑动和拖动，等待页面目标出现 |
+| 点击与手势 | 按控件或坐标点击、长按，滑动和拖动，等待页面目标出现 |
 | 中文与长文本输入 | 一次提供完整 Unicode 文字，长文本分段输入并支持续传 |
 | 连续任务 | 将已知点击、输入、等待等步骤组成一次 batch，减少模型往返 |
 | 列表搜索与采集 | 有界滚动查找、重叠读取与去重，返回覆盖边界 |
@@ -191,7 +191,7 @@ sh scripts/install.sh
 
 ## 工具概览
 
-模型可用 18 个工具，另有 2 个仅供屏幕 widget 使用的工具。
+模型可用 19 个工具，另有 2 个仅供屏幕 widget 使用的工具。
 
 | 工具 | 用途 |
 | --- | --- |
@@ -200,6 +200,7 @@ sh scripts/install.sh
 | `pua_screenshot` | 触发 iOS 系统截屏并存入手机相册，供手机内发送、上传或使用 |
 | `pua_apps`、`pua_launch_app` | 查询 App 标识、读取安装证据和启动 App |
 | `pua_tap`、`pua_swipe`、`pua_press_button` | 点击、滑动、主屏幕等操作 |
+| `pua_long_press` | 按控件或 iPhone 点坐标长按，`duration` 以秒为单位，默认 0.8 秒 |
 | `pua_type_text`、`pua_wait` | Unicode 输入与有界等待 |
 | `pua_batch`、`pua_scroll_find`、`pua_collect_list` | 组合动作、滚动查找与列表采集 |
 | `pua_screen`、`pua_metrics` | 预览开关与有界耗时统计 |

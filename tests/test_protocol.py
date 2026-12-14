@@ -147,9 +147,9 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(responses[1]["result"], {})
         tools = responses[2]["result"]["tools"]
         names = [tool["name"] for tool in tools]
-        self.assertEqual(len(names), 20)
+        self.assertEqual(len(names), 21)
         self.assertEqual(len(names), len(set(names)))
-        for name in ("pua_ready", "pua_setup", "pua_observe", "pua_tap", "pua_type_text", "pua_batch", "pua_collect_list", "pua_apps"):
+        for name in ("pua_ready", "pua_setup", "pua_observe", "pua_tap", "pua_long_press", "pua_type_text", "pua_batch", "pua_collect_list", "pua_apps"):
             self.assertIn(name, names)
         for tool in tools:
             self.assertEqual(tool["inputSchema"]["type"], "object")
@@ -166,14 +166,14 @@ class ProtocolTests(unittest.TestCase):
         def resolved(schema, prop):
             value = schema["properties"][prop]
             return schema["$defs"][value["$ref"].split("/")[-1]] if "$ref" in value else value
-        for name in ("pua_tap", "pua_swipe", "pua_type_text", "pua_press_button", "pua_launch_app"):
+        for name in ("pua_tap", "pua_long_press", "pua_swipe", "pua_type_text", "pua_press_button", "pua_launch_app"):
             with self.subTest(name=name):
                 schema = tools[name]["inputSchema"]
                 self.assertEqual(resolved(schema, "observe")["default"], "none")
                 self.assertEqual(set(resolved(schema, "expect")["properties"]), set(resolved(tools["pua_find"]["inputSchema"], "selector")["properties"]))
-                if name != "pua_tap":
+                if name not in ("pua_tap", "pua_long_press"):
                     self.assertFalse(schema["properties"]["verify"]["default"])
-        for name in ("pua_tap", "pua_swipe"):
+        for name in ("pua_tap", "pua_long_press", "pua_swipe"):
             self.assertNotIn("observation_id", tools[name]["inputSchema"].get("required", []))
         batch_steps = tools["pua_batch"]["inputSchema"]["properties"]["steps"]["items"]["oneOf"]
         def contract(value, definitions):
@@ -435,6 +435,8 @@ class ProtocolTests(unittest.TestCase):
             ("pua_tap", {"x": 10}),
             ("pua_tap", {"y": 200}),
             ("pua_tap", {"selector": {"label": "Target"}, "x": 10}),
+            ("pua_long_press", {"y": 200}),
+            ("pua_long_press", {"selector": {"label": "Target"}, "x": 10, "y": 200}),
         ]
         for name, arguments in invalid:
             with self.subTest(name=name, arguments=arguments), self.assertRaises(WDAError) as caught:
@@ -442,9 +444,87 @@ class ProtocolTests(unittest.TestCase):
             self.assertEqual(caught.exception.code, "invalid_argument")
         self.assertEqual(client.calls, [])
 
+    def test_long_press_uses_native_routes_and_existing_action_results(self):
+        runtime, client = self.runtime()
+        result = runtime.call("pua_long_press", {"x": 10, "y": 200})
+        self.assertTrue(result["action_complete"])
+        self.assertTrue(result["verification_deferred"])
+        self.assertNotIn("observation", result)
+
+        result = runtime.call("pua_long_press", {
+            "selector": {"label": "Target"}, "duration": 1.25, "observe": "tree",
+            "expect": {"label": "Target"},
+        })
+        self.assertTrue(result["verified"])
+        self.assertIn("observation", result)
+        self.assertEqual(client.actions(), [
+            ("POST", "/wda/touchAndHold", {"x": 10, "y": 200, "duration": 0.8}),
+            ("POST", "/wda/element/target/touchAndHold", {"duration": 1.25}),
+        ])
+
+    def test_invalid_long_press_duration_rejects_entire_batch(self):
+        runtime, client = self.runtime()
+        for duration in (False, float("inf"), float("nan"), 0, 5.01, 10**309):
+            steps = [
+                {"op": "tap", "args": {"x": 10, "y": 200}},
+                {"op": "long_press", "args": {"x": 10, "y": 200, "duration": duration}},
+            ]
+            with self.subTest(duration=duration), self.assertRaises(WDAError) as caught:
+                runtime.call("pua_batch", {"steps": steps})
+            self.assertEqual(caught.exception.code, "invalid_argument")
+            self.assertEqual(client.calls, [])
+
+    def test_stdio_rejects_an_oversized_long_press_duration_as_invalid(self):
+        reply, = self.exchange([{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+            "name": "pua_long_press", "arguments": {"x": 10, "y": 200, "duration": 10**309},
+        }}])
+        self.assertTrue(reply["result"]["isError"])
+        error = payload(reply["result"])["error"]
+        self.assertEqual(error["code"], "invalid_argument")
+        self.assertFalse(error["uncertain"])
+
+    def test_ambiguous_long_press_error_and_recovery_agree(self):
+        runtime, client = self.runtime()
+        client.elements.append({**client.elements[0], "id": "second", "rect": {
+            "x": 70, "y": 350, "width": 250, "height": 44,
+        }})
+        with self.assertRaises(WDAError) as caught:
+            runtime.call("pua_long_press", {"selector": {"label": "Target"}, "duration": 1.25})
+        error = payload(result_content({"error": caught.exception.as_dict()}))["error"]
+        self.assertEqual(error["code"], "ambiguous_target")
+        self.assertNotIn("tap", error["message"].lower())
+        self.assertFalse(error["action_executed"])
+        self.assertEqual(len(error["candidates"]), 2)
+        self.assertEqual(error["recovery"]["next_tool"], "pua_long_press")
+        self.assertIn("duration=1.25", error["recovery"]["next_step"])
+        self.assertEqual(client.actions(), [])
+
+    def test_batch_long_press_recovery_preserves_the_gesture_and_duration(self):
+        runtime, client = self.runtime()
+        client.elements[0]["hittable"] = False
+        steps = [
+            {"op": "tap", "args": {"x": 10, "y": 200}},
+            {"op": "long_press", "args": {"selector": {"label": "Target"}, "duration": 1.25}},
+            {"op": "tap", "args": {"x": 20, "y": 200}},
+        ]
+        result = runtime.call("pua_batch", {"steps": steps})
+        self.assertEqual((result["completed_steps"], result["stopped_at"]), (1, 1))
+        self.assertEqual(result["stop_reason"], "occluded_target")
+        error = result["error"]
+        self.assertTrue(result["results"][0]["action_executed"])
+        self.assertFalse(error["action_executed"])
+        self.assertIn("This step sent no gesture", error["message"])
+        self.assertNotIn("tap", error["message"].lower())
+        recovery = error["recovery"]
+        self.assertEqual(recovery["next_tool"], "pua_long_press")
+        self.assertIn("duration=1.25", recovery["next_step"])
+        self.assertIn("image", result["error"]["observation"])
+        self.assertEqual(client.actions(), [("POST", "/wda/tap", {"x": 10, "y": 200})])
+
     def test_unbound_coordinates_and_region_still_check_viewport_before_mutation(self):
         for name, arguments in (
             ("pua_tap", {"x": 390, "y": 200}),
+            ("pua_long_press", {"x": 390, "y": 200}),
             ("pua_swipe", {"region": {"x": 300, "y": 200, "width": 200, "height": 200}}),
         ):
             with self.subTest(name=name):
@@ -463,9 +543,10 @@ class ProtocolTests(unittest.TestCase):
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         try:
             self.assertEqual(worker.stdout.readline().strip(), "locked")
-            with self.assertRaises(WDAError) as caught:
-                runtime.call("pua_tap", {"selector": {"label": "Target"}, "observe": "none"})
-            self.assertEqual(caught.exception.code, "device_busy")
+            for name in ("pua_tap", "pua_long_press"):
+                with self.assertRaises(WDAError) as caught:
+                    runtime.call(name, {"selector": {"label": "Target"}, "observe": "none"})
+                self.assertEqual(caught.exception.code, "device_busy")
             self.assertEqual(client.calls, [])
         finally:
             try:
@@ -492,10 +573,11 @@ class ProtocolTests(unittest.TestCase):
     def test_locked_phone_blocks_mutations_before_semantic_lookup(self):
         runtime, client = self.runtime()
         client.locked = True
-        with self.assertRaises(WDAError) as caught:
-            runtime.call("pua_tap", {"selector": {"label": "Target"}, "observe": "none"})
-        self.assertEqual(caught.exception.code, "phone_locked")
-        self.assertEqual(client.calls, [("GET", "/wda/locked", None)])
+        for name in ("pua_tap", "pua_long_press"):
+            with self.assertRaises(WDAError) as caught:
+                runtime.call(name, {"selector": {"label": "Target"}, "observe": "none"})
+            self.assertEqual(caught.exception.code, "phone_locked")
+        self.assertEqual(client.calls, [("GET", "/wda/locked", None)] * 2)
         self.assertEqual(client.actions(), [])
 
     def test_ready_requires_unlocked_phone_before_session_or_observation(self):
