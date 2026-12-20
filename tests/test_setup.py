@@ -131,6 +131,21 @@ class SetupTests(unittest.TestCase):
         self.assertEqual(parsed["pairing_state"], "unpaired")
         self.assertEqual(parsed["unlocked"], "user_check_required")
 
+    def test_devicectl_without_reality_field_lists_physical_device(self):
+        # Xcode 27.1 omits "reality" from both hardwareProperties and properties.hardware.
+        document = {"result": {"devices": [
+            {"identifier": "CORE-DEVICE", "hardwareProperties": {"deviceType": "iPhone", "platform": "iOS",
+                                                                  "productType": "iPhone12,1", "udid": "00008030-UDID"},
+             "deviceProperties": {"bootState": "booted", "name": "iPhone", "osVersionNumber": "18.7.2"},
+             "connectionProperties": {"pairingState": "paired", "transportType": "wired", "tunnelState": "disconnected"}},
+            {"identifier": "IPAD-DEVICE", "hardwareProperties": {"deviceType": "iPad", "platform": "iOS", "udid": "IPAD-UDID"},
+             "deviceProperties": {"name": "iPad", "osVersionNumber": "18.7.2"},
+             "connectionProperties": {"pairingState": "paired", "transportType": "wired"}}]}}
+        devices = wda_setup.SetupManager.parse_devices(document)
+        self.assertEqual([device["udid"] for device in devices], ["00008030-UDID", "IPAD-UDID"])
+        self.assertEqual(devices[0]["pairing_state"], "paired")
+        self.assertEqual(devices[0]["ios_version"], "18.7.2")
+
     def test_job_status_redacts_and_reports_actionable_signing_failure(self):
         job = self.job()
         job["state"] = "failed"
@@ -287,6 +302,8 @@ class SetupTests(unittest.TestCase):
         self.assertIn("id=" + config["udid"], command)
         self.assertIn(str(self.manager.state_dir / "derived_data"), command)
         self.assertIn("USE_PORT=8100", command)
+        self.assertIn("-allowProvisioningUpdates", command)
+        self.assertIn("-allowProvisioningDeviceRegistration", command)
 
     def test_actual_worker_completes_failure_without_blocking_caller(self):
         # Unsupported internal action exercises a real worker, private job output,
