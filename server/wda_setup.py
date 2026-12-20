@@ -891,6 +891,27 @@ def _worker(state_dir, job_id, owner_token, base_url):
     return 0 if job["state"] == "succeeded" else 1
 
 
+def clear_session_cache(state_dir):
+    """Delete the shared WDA session cache under the operation lock.
+
+    Runtime.call() already does this after pua_setup(start/stop/configure);
+    the standalone CLI must match it, otherwise a runner restart leaves an
+    expired session id in session.json that the next pua_ready adopts (#59).
+    """
+    cache_path = state_dir / "session.json"
+    if not cache_path.exists():
+        return False
+    lock_path = state_dir / "operation.lock"
+    with lock_path.open("a") as lock:
+        lock_path.chmod(0o600)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            cache_path.unlink(missing_ok=True)
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+    return True
+
+
 def main():
     parser = argparse.ArgumentParser(description="Manage pinned WDA without arbitrary shell commands.")
     parser.add_argument("--state-dir", type=Path)
@@ -910,6 +931,8 @@ def main():
     manager = SetupManager(args.state_dir, args.base_url)
     kwargs = {key: getattr(args, key) for key in ("udid", "team_id", "bundle_id", "source_dir", "local_port", "device_port", "job_id") if getattr(args, key) is not None}
     result = manager.doctor() if args.action == "doctor" else manager.setup(args.action, **kwargs)
+    if result.get("ok") and args.action in ("stop", "configure", "start"):
+        clear_session_cache(manager.state_dir)
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0 if result.get("ok") else 1
 
