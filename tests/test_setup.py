@@ -1,5 +1,6 @@
 import os
 import io
+import json
 import datetime as dt
 from pathlib import Path
 import signal
@@ -287,6 +288,39 @@ class SetupTests(unittest.TestCase):
         self.assertIn("id=" + config["udid"], command)
         self.assertIn(str(self.manager.state_dir / "derived_data"), command)
         self.assertIn("USE_PORT=8100", command)
+
+    def test_standalone_cli_clears_session_cache_after_lifecycle_actions(self):
+        self.configure()
+        cache = self.manager.state_dir / "session.json"
+        for action in ("start", "stop", "configure"):
+            cache.write_text(json.dumps({"url": "http://127.0.0.1:18100", "session_id": "expired-sid"}))
+            with patch.object(wda_setup.SetupManager, "setup", return_value={"ok": True}), \
+                 patch.object(sys, "argv", ["wda_setup.py", "--state-dir", str(self.manager.state_dir), action]), \
+                 patch("builtins.print"):
+                self.assertEqual(wda_setup.main(), 0)
+            self.assertFalse(cache.exists(), action)
+
+    def test_standalone_cli_keeps_session_cache_when_action_is_not_lifecycle(self):
+        self.configure()
+        cache = self.manager.state_dir / "session.json"
+        cache.write_text(json.dumps({"url": "http://127.0.0.1:18100", "session_id": "live-sid"}))
+        for action in ("status", "doctor"):
+            with patch.object(wda_setup.SetupManager, "setup", return_value={"ok": True}), \
+                 patch.object(wda_setup.SetupManager, "doctor", return_value={"ok": True}), \
+                 patch.object(sys, "argv", ["wda_setup.py", "--state-dir", str(self.manager.state_dir), action]), \
+                 patch("builtins.print"):
+                self.assertEqual(wda_setup.main(), 0)
+            self.assertTrue(cache.exists(), action)
+
+    def test_standalone_cli_keeps_session_cache_when_lifecycle_action_fails(self):
+        self.configure()
+        cache = self.manager.state_dir / "session.json"
+        cache.write_text(json.dumps({"url": "http://127.0.0.1:18100", "session_id": "live-sid"}))
+        with patch.object(wda_setup.SetupManager, "setup", return_value={"ok": False, "error": "nope"}), \
+             patch.object(sys, "argv", ["wda_setup.py", "--state-dir", str(self.manager.state_dir), "stop"]), \
+             patch("builtins.print"):
+            self.assertEqual(wda_setup.main(), 1)
+        self.assertTrue(cache.exists())
 
     def test_actual_worker_completes_failure_without_blocking_caller(self):
         # Unsupported internal action exercises a real worker, private job output,
