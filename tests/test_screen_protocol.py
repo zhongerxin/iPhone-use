@@ -133,6 +133,10 @@ class ScreenProtocolTests(unittest.TestCase):
         for name in ("pua_ready", "pua_screen"):
             self.assertEqual(tools[name]["_meta"]["ui"]["resourceUri"], SCREEN_URI)
         self.assertEqual(tools["pua_screen"]["_meta"]["openai/ui"]["entrypoints"], [{"type": "thread"}])
+        self.assertEqual(
+            tools["pua_screen"]["_meta"]["com.google.antigravity/ui"]["entrypoints"],
+            [{"type": "aux_pane", "title": "手机屏幕", "hideFloatingComposer": True}],
+        )
         for name in ("pua_screen_frame", "pua_screen_action"):
             self.assertEqual(tools[name]["_meta"]["ui"]["visibility"], ["app"])
         self.assertEqual(tools["pua_screen_action"]["inputSchema"]["properties"]["action"]["enum"], ["refresh", "home", "screenshot", "tap", "drag", "viewport"])
@@ -155,7 +159,11 @@ class ScreenProtocolTests(unittest.TestCase):
         self.assertEqual(content["mimeType"], "text/html;profile=mcp-app")
         self.assertEqual(content["text"], (ROOT / "assets/phone-screen.html").read_text())
         self.assertFalse(content["_meta"]["ui"]["prefersBorder"])
-        self.assertEqual(content["_meta"]["ui"]["csp"], {"connectDomains": [], "resourceDomains": []})
+        csp = content["_meta"]["ui"]["csp"]
+        self.assertEqual(csp["resourceDomains"], [])
+        self.assertEqual(len(csp["connectDomains"]), 2)
+        self.assertRegex(csp["connectDomains"][0], r"^ws://127\.0\.0\.1:\d+$")
+        self.assertRegex(csp["connectDomains"][1], r"^http://127\.0\.0\.1:\d+$")
         self.assertEqual(content["_meta"]["openai/ui"]["availableDisplayModes"], ["fullscreen"])
 
     def test_invalid_resource_uri_cannot_read_files_and_following_ping_survives(self):
@@ -379,21 +387,42 @@ class ScreenProtocolTests(unittest.TestCase):
 
     def test_pointer_actions_map_exact_points_and_invalidate_model_focus(self):
         runtime, client, screen = self.runtime()
+        # First verify fastTouch primary path (sessionless, zero activeApplication/AX overhead)
+        orig_request = client.request
+        fast_enabled = True
+        def stub_request(method, path, payload=None, timeout=None):
+            if path == "/wda/fastTouch":
+                client.calls.append((method, path, payload))
+                if not fast_enabled:
+                    raise WDAError("unknown command", "Unhandled endpoint: /wda/fastTouch")
+                return {"value": None}
+            return orig_request(method, path, payload, timeout)
+        client.request = stub_request
         runtime.phone.pending_input = {"token": "old"}
         args = dict(action="tap", x=100, y=200, width=390, height=844)
-        self.assertTrue(runtime.call("pua_screen_action", args)["ok"])
+        res = runtime.call("pua_screen_action", args)
+        self.assertTrue(res["ok"] and res["fast"])
+        self.assertEqual(client.calls[-1][0:2], ("POST", "/wda/fastTouch"))
+        self.assertIn(("tap", {"viewport":{"width":390,"height":844},"point":{"x":100,"y":200}}),screen.events)
+        self.assertIsNone(runtime.phone.pending_input)
+        args.update(action="drag", to_x=120, to_y=500, duration=.25)
+        res_drag = runtime.call("pua_screen_action", args)
+        self.assertTrue(res_drag["ok"] and res_drag["fast"])
+        self.assertEqual(client.calls[-1], ("POST", "/wda/fastTouch",
+                         {"action":"drag","width":390,"height":844,"fromX":100,"fromY":200,"toX":120,"toY":500,"duration":.25}))
+        # Now verify automatic fallback to W3C /actions & /wda/dragfromtoforduration when unpatched WDA rejects /wda/fastTouch
+        fast_enabled = False
+        args = dict(action="tap", x=100, y=200, width=390, height=844)
+        self.assertFalse(runtime.call("pua_screen_action", args)["fast"])
         self.assertEqual(client.actions()[-1], ("POST", "/actions", {"actions":[{
             "type":"pointer","id":"preview-finger","parameters":{"pointerType":"touch"},
             "actions":[{"type":"pointerMove","duration":0,"origin":"viewport","x":100,"y":200},
                        {"type":"pointerDown","button":0},{"type":"pause","duration":50},
                        {"type":"pointerUp","button":0}]}]}))
-        self.assertIn(("tap", {"viewport":{"width":390,"height":844},"point":{"x":100,"y":200}}),screen.events)
-        self.assertIsNone(runtime.phone.pending_input)
         args.update(action="drag", to_x=120, to_y=500, duration=.25)
-        runtime.call("pua_screen_action", args)
+        self.assertFalse(runtime.call("pua_screen_action", args)["fast"])
         self.assertEqual(client.actions()[-1], ("POST", "/wda/dragfromtoforduration",
                          {"fromX":100,"fromY":200,"toX":120,"toY":500,"duration":.25}))
-        self.assertEqual(len(client.actions()), 2)
 
     def test_pointer_rejects_paused_locked_rotated_outside_and_malformed_input(self):
         for change, code in [("paused", "preview_paused"), ("locked", "phone_locked"),
@@ -584,6 +613,106 @@ class ScreenProtocolTests(unittest.TestCase):
         runtime.close()
         self.assertTrue(screen.closed)
         client.close.assert_called_once_with()
+
+    def test_fast_screen_command_uses_fast_touch_and_falls_back_cleanly(self):
+        runtime, client, screen = self.runtime()
+        fast_client = FakeWDA()
+        fast_client.close = Mock()
+        orig_request = fast_client.request
+        fast_enabled = True
+        def stub_request(method, path, payload=None, timeout=None):
+            if path == "/wda/fastTouch":
+                fast_client.calls.append((method, path, payload))
+                if not fast_enabled:
+                    raise WDAError("unknown command", "Unhandled endpoint: /wda/fastTouch")
+                return {"value": None}
+            return orig_request(method, path, payload, timeout)
+        fast_client.request = stub_request
+        runtime._fast_client = fast_client
+        runtime.phone.pending_input = {"token": "old"}
+        res = runtime.fast_screen_command({"type": "tap", "x": 100, "y": 200, "width": 402, "height": 874})
+        self.assertEqual(res, {"ok": True, "action": "tap", "fast": True})
+        self.assertEqual(fast_client.calls[-1][0:2], ("POST", "/wda/fastTouch"))
+        self.assertIsNone(runtime.phone.pending_input)
+        drag = runtime.fast_screen_command({
+            "type": "drag",
+            "points": [[100, 500, 0], [100, 300, 0.08]],
+            "width": 402, "height": 874,
+        })
+        self.assertEqual(drag, {"ok": True, "action": "drag", "fast": True})
+        self.assertEqual(fast_client.calls[-1][2]["points"], [[100.0, 500.0, 0.0], [100.0, 300.0, 0.08]])
+        # Paused preview refuses fast input without calling WDA.
+        screen.is_paused = True
+        with self.assertRaises(WDAError) as caught:
+            runtime.fast_screen_command({"type": "tap", "x": 10, "y": 10, "width": 402, "height": 874})
+        self.assertEqual(caught.exception.code, "preview_paused")
+        # Fallback to W3C /actions if WDA returns unknown command on /wda/fastTouch.
+        screen.is_paused = False
+        fast_enabled = False
+        fallback = runtime.fast_screen_command({"type": "drag", "fromX": 100, "fromY": 500, "toX": 100, "toY": 200, "duration": 0.08, "width": 402, "height": 874})
+        self.assertEqual(fallback, {"ok": True, "action": "drag", "fast": False})
+        self.assertFalse(runtime._fast_touch_supported)
+        self.assertEqual(fast_client.actions()[-1][1], "/actions")
+
+    def test_live_websocket_server_rejects_bad_token_and_streams_binary_frames(self):
+        import base64 as _b64, hashlib as _hashlib, socket as _sock, struct as _struct
+        from wda_screen import ScreenHub
+        from wda_live import LiveScreenServer
+        hub = ScreenHub(self.directory.name)
+        self.addCleanup(hub.close)
+        commands = []
+        srv = LiveScreenServer(hub, lambda msg: (commands.append(msg), {"ok": True})[1])
+        self.addCleanup(srv.close)
+        # Reject wrong token with 403
+        with _sock.create_connection(("127.0.0.1", srv.port), timeout=3) as s:
+            s.sendall(b"GET /ws?token=wrong HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n")
+            self.assertIn(b"403 Forbidden", s.recv(1024))
+        # Valid token connects, receives binary JPEG frame, and round-trips tap command
+        hub._publish_frame(b"\xff\xd8\xff\xe0TESTJPEG\xff\xd9", 402, 874, threading.Event())
+        with _sock.create_connection(("127.0.0.1", srv.port), timeout=3) as s:
+            key = _b64.b64encode(b"0123456789abcdef").decode()
+            s.sendall(f"GET /ws?token={srv.token} HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n".encode())
+            resp = s.recv(1024)
+            self.assertIn(b"101 Switching Protocols", resp)
+            # Read one binary frame (opcode 0x2)
+            def read_exact(n):
+                b = bytearray()
+                while len(b) < n:
+                    b.extend(s.recv(n - len(b)))
+                return bytes(b)
+            b1, b2 = read_exact(2)
+            opcode = b1 & 0x0F
+            length = b2 & 0x7F
+            if length == 126:
+                (length,) = _struct.unpack("!H", read_exact(2))
+            payload = read_exact(length)
+            self.assertEqual(opcode, 0x2)
+            (hdr_len,) = _struct.unpack(">I", payload[:4])
+            meta = json.loads(payload[4:4 + hdr_len])
+            jpeg = payload[4 + hdr_len:]
+            self.assertEqual(jpeg, b"\xff\xd8\xff\xe0TESTJPEG\xff\xd9")
+            self.assertEqual((meta["width"], meta["height"], meta["seq"]), (402, 874, 1))
+            # Send masked tap command and verify ack
+            cmd = json.dumps({"type": "tap", "id": 7, "x": 50, "y": 60, "width": 402, "height": 874}).encode()
+            mask = b"\x12\x34\x56\x78"
+            masked = bytes(cmd[i] ^ mask[i & 3] for i in range(len(cmd)))
+            s.sendall(bytes([0x81, 0x80 | len(cmd)]) + mask + masked)
+            ack = None
+            for _ in range(5):
+                b1, b2 = read_exact(2)
+                op = b1 & 0x0F
+                ln = b2 & 0x7F
+                if ln == 126:
+                    (ln,) = _struct.unpack("!H", read_exact(2))
+                body = read_exact(ln)
+                if op == 0x1:
+                    parsed = json.loads(body)
+                    if parsed.get("type") == "ack":
+                        ack = parsed
+                        break
+            self.assertIsNotNone(ack)
+            self.assertEqual((ack["id"], ack["ok"]), (7, True))
+            self.assertEqual(commands[0]["type"], "tap")
 
 
 if __name__ == "__main__":

@@ -68,7 +68,7 @@ class SnapshotRestoreRuntimeTests(unittest.TestCase):
             value = False
         elif path.endswith("/window/size"):
             value = {"width": 390, "height": 844}
-        elif path.endswith("/actions"):
+        elif path.endswith("/actions") or path == "/wda/fastTouch":
             self.journal_events.append(("pointer", dict(self.native_settings), self.cache()))
             value = None
         else:
@@ -156,7 +156,7 @@ class SnapshotRestoreRuntimeTests(unittest.TestCase):
             with self.assertRaises(WDAError):
                 self.peer.call("pua_screen_action", {
                     "action": "tap", "x": 50, "y": 120, "width": 390, "height": 844})
-        self.assertFalse(any(path.endswith("/actions") for _, path, _ in self.requests))
+        self.assertFalse(any(path.endswith("/actions") or path == "/wda/fastTouch" for _, path, _ in self.requests))
         self.assertEqual(self.cache()["settings_restore"], self.restore)
 
     def test_journal_precedes_native_apply_and_survives_until_restore_response(self):

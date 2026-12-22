@@ -174,6 +174,11 @@ class PhoneController:
         self._viewport_cache=None
         self.pending_input=None
 
+    def external_pointer(self):
+        """Interactive preview touch: invalidate model typing focus without discarding viewport geometry."""
+        self.accepted_actions+=1
+        self.pending_input=None
+
     def reset(self):
         """Forget context tied to a PUA session that was closed or replaced."""
         self.snapshots.clear()
