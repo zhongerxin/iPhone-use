@@ -688,6 +688,27 @@ class SetupTests(unittest.TestCase):
         self.assertIn("service_started_at", stored)
         self.assertNotIn("recovery_target", self.manager._job_status(stored))
 
+    def test_source_accepts_bundled_fast_patch_and_rejects_arbitrary_dirty_diff(self):
+        source = Path(self.temp.name) / "patched-wda"
+        (source / "WebDriverAgent.xcodeproj").mkdir(parents=True)
+        (source / "WebDriverAgent.xcodeproj/project.pbxproj").write_text("fixture")
+        patch_text = wda_setup.WDA_FAST_PATCH.read_text(encoding="utf-8")
+        self.assertIn(wda_setup.hashlib.sha256(patch_text.encode("utf-8")).hexdigest(), wda_setup.WDA_ALLOWED_PATCH_DIGESTS)
+        # Bundled audited patch is accepted
+        with patch.object(wda_setup, "_run", side_effect=[
+            {"ok": True, "stdout": wda_setup.WDA_COMMIT + "\n"},
+            {"ok": True, "stdout": " M WebDriverAgentLib/Commands/FBTouchActionCommands.m\n"},
+            {"ok": True, "stdout": patch_text},
+        ]):
+            self.assertEqual(self.manager._source({"source_dir": str(source)}), source.resolve())
+        # Arbitrary dirty diff is still rejected
+        with patch.object(wda_setup, "_run", side_effect=[
+            {"ok": True, "stdout": wda_setup.WDA_COMMIT + "\n"},
+            {"ok": True, "stdout": " M WebDriverAgentLib/Commands/FBTouchActionCommands.m\n"},
+            {"ok": True, "stdout": "diff --git a/foo b/foo\n+unexpected\n"},
+        ]), self.assertRaises(ValueError):
+            self.manager._source({"source_dir": str(source)})
+
 
 if __name__ == "__main__":
     unittest.main()

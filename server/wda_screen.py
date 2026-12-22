@@ -126,6 +126,8 @@ class ScreenHub:
         self._state_path = self.state_dir / "screen-state.json"
         self._lock_path = self.state_dir / ".screen-state.lock"
         self._lock = threading.RLock()
+        self._cond = threading.Condition(self._lock)
+        self._notify_gen = 0
         self._thread = None
         self._child = None
         self._stop = threading.Event()
@@ -262,6 +264,61 @@ class ScreenHub:
         """Fast initial widget metadata. Capture starts only on a live frame poll."""
         return self._wire(self._read_state(), include_frame=False)
 
+    def _notify(self):
+        with self._lock:
+            self._notify_gen += 1
+            self._cond.notify_all()
+
+    def live_snapshot(self, after_seq=0, last_event_id=0):
+        """Ensure capture is leased/running and return raw JPEG bytes (no base64) plus metadata."""
+        state = self._read_state()
+        if state["paused"]:
+            self.close()
+        else:
+            with self._lock:
+                self._lease_until = time.monotonic() + FRAME_LEASE_SECONDS
+                if self._thread is None or not self._thread.is_alive():
+                    self._stop = threading.Event()
+                    self._thread = threading.Thread(target=self._run, args=(self._stop,), daemon=True,
+                                                    name="wda-screen-stream")
+                    self._thread.start()
+        with self._lock:
+            frame = self._frame if not state["paused"] else None
+            jpeg = None
+            seq = 0
+            width = 0
+            height = 0
+            if frame is not None:
+                seq = frame["seq"]
+                width = frame["width"]
+                height = frame["height"]
+                if seq != after_seq:
+                    jpeg = frame["_jpeg"]
+            meta = {
+                "server_time": self._now(),
+                "stream_id": self._stream_id,
+                "device": self.device,
+                "frame_available": self._frame is not None and not state["paused"],
+                "frame_age_ms": max(0, int((time.monotonic() - self._received_at) * 1000)) if self._received_at is not None else None,
+                "viewport": state["viewport"],
+                "busy": bool(state["actors"] or state["finished_at"]) and not state["paused"],
+                "input_busy": bool(state["actors"]) and not state["paused"],
+                "paused": state["paused"],
+                "pause_reason": state["pause_reason"],
+                "events": [event for event in state["events"] if event["id"] > last_event_id] if not state["paused"] else [],
+                "seq": seq,
+                "width": width,
+                "height": height,
+                "gen": self._notify_gen,
+            }
+            return {"meta": meta, "jpeg": jpeg}
+
+    def wait_update(self, last_seq=0, last_gen=0, timeout=0.25):
+        with self._cond:
+            if (self._frame is not None and self._frame["seq"] != last_seq) or self._notify_gen != last_gen:
+                return
+            self._cond.wait(timeout=timeout)
+
     def frame(self, after_seq=0, last_event_id=0):
         state = self._read_state()
         if state["paused"]:
@@ -282,6 +339,8 @@ class ScreenHub:
             self._stop.set()
             child = self._child
             self._frame = None
+            self._notify_gen += 1
+            self._cond.notify_all()
         if child and child.poll() is None:
             try:
                 child.terminate()
@@ -297,6 +356,8 @@ class ScreenHub:
         with self._lock:
             self._stream_id = uuid.uuid4().hex
             self._seq = 0
+            self._notify_gen += 1
+            self._cond.notify_all()
         return self._wire(self._read_state(), include_frame=False)
 
     def pause_status(self):
@@ -345,6 +406,7 @@ class ScreenHub:
                 state["events"] = []
         if paused:
             self.close()
+        self._notify()
         return self._wire(self._read_state())
 
     def set_viewport(self, viewport):
@@ -352,6 +414,7 @@ class ScreenHub:
         if cleaned:
             with self._state_transaction() as state:
                 state["viewport"] = cleaned
+            self._notify()
 
     def begin(self, op):
         # Operation names, app IDs, text and selectors are deliberately not stored.
@@ -359,12 +422,14 @@ class ScreenHub:
         with self._state_transaction() as state:
             if not state["paused"]:
                 state["actors"][token] = self._now()
+        self._notify()
         return token
 
     def end(self, token):
         with self._state_transaction() as state:
             if state["actors"].pop(token, None) is not None and not state["paused"]:
                 state["finished_at"] = self._now()
+        self._notify()
 
     def gesture(self, kind, point=None, from_point=None, to_point=None, duration_ms=0, viewport=None):
         if kind == "tap":
@@ -389,6 +454,7 @@ class ScreenHub:
             if cleaned_viewport:
                 event["viewport"] = cleaned_viewport
             state["events"] = (state["events"] + [event])[-32:]
+        self._notify()
 
     def _live(self, stop):
         with self._lock:
@@ -407,6 +473,8 @@ class ScreenHub:
             self._seq += 1
             self._frame = {"seq": self._seq, "_jpeg": raw,
                            "mimeType": "image/jpeg", "width": width, "height": height}
+            self._notify_gen += 1
+            self._cond.notify_all()
 
     def _command(self):
         try:

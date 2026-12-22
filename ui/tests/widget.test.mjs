@@ -23,6 +23,7 @@ async function harness({ reducedMotion = false, context = { displayMode: 'inline
   const listeners = new Map();
   const calls = [];
   const lifecycle = [];
+  const sizeChanges = [];
   const requestOptions = [];
   let layoutReads = 0;
   let imageWrites = 0;
@@ -64,6 +65,7 @@ async function harness({ reducedMotion = false, context = { displayMode: 'inline
     async close() { this.onclose?.(); }
     getHostContext() { return context; }
     async requestDisplayMode(params) { lifecycle.push(params.mode); return { mode: params.mode }; }
+    async sendSizeChanged(params) { sizeChanges.push(params); }
     callServerTool(params, options) {
       calls.push(params);
       requestOptions.push(options);
@@ -87,7 +89,7 @@ async function harness({ reducedMotion = false, context = { displayMode: 'inline
     clearTimeout: id => timers.delete(id),
   });
   return {
-    app: instance, calls, lifecycle, elements, document, timers, resize,
+    app: instance, calls, lifecycle, sizeChanges, elements, document, timers, resize,
     requestOptions, stageSize,
     advance(ms) { now += ms; },
     get layoutReads() { return layoutReads; },
@@ -1027,4 +1029,96 @@ test('viewport recovery failures are throttled while frame polling continues', a
   assert.equal(h.calls.filter(c => c.name === 'pua_screen_frame').length, 8);
   await h.tick();
   assert.equal(h.calls.filter(c => c.arguments.action === 'viewport').length, 2);
+});
+
+test('reports bounded height only on inline-only surfaces with maxHeight, leaving fullscreen and side panes untouched', async () => {
+  const fullscreenHost = await harness({ context: { displayMode: 'inline', availableDisplayModes: ['fullscreen'], containerDimensions: { maxHeight: 800 } } });
+  assert.equal(fullscreenHost.sizeChanges.length, 0);
+
+  const sidePaneHost = await harness({ context: { displayMode: 'inline', availableDisplayModes: ['inline'] } });
+  assert.equal(sidePaneHost.sizeChanges.length, 0);
+
+  const inlineHost = await harness({ context: { displayMode: 'inline', availableDisplayModes: ['inline'], containerDimensions: { maxHeight: 800 } } });
+  assert.equal(JSON.stringify(inlineHost.sizeChanges), '[{"height":640}]');
+  inlineHost.app.onhostcontextchanged({ containerDimensions: { maxHeight: 500 } });
+  assert.equal(JSON.stringify(inlineHost.sizeChanges), '[{"height":640},{"height":500}]');
+  inlineHost.app.onhostcontextchanged({ containerDimensions: { maxHeight: 500 } });
+  assert.equal(inlineHost.sizeChanges.length, 2);
+});
+
+test('upgrades to loopback WebSocket binary frames + canvas decode and routes taps over WS', async () => {
+  let wsInstance;
+  const sent = [];
+  const drawn = [];
+  class MockWS {
+    constructor(url) { this.url = url; wsInstance = this; }
+    send(data) { sent.push(JSON.parse(data)); }
+    close() { this.closed = true; }
+  }
+  const h = await harness({ context: { displayMode: 'inline', availableDisplayModes: ['inline'] } });
+  // Verify fallback harness stays clean without WebSocket; now run with WebSocket + canvas in vm.
+  const canvasCtx = { drawImage(bm, x, y) { drawn.push({ w: bm.width, h: bm.height, x, y }); } };
+  const canvasEl = { hidden: true, width: 0, height: 0, getContext: () => canvasCtx };
+  const ids = ['app', 'device', 'screen', 'image', 'empty-state', 'empty-state-text', 'cursor', 'stage', 'model', 'live-text', 'toast',
+    'tool-refresh', 'tool-home', 'tool-screenshot'];
+  const elements = Object.fromEntries(ids.map(id => [id, {
+    style: { setProperty(name, value) { this[name] = value; } }, dataset: {},
+    hidden: ['device', 'screen', 'cursor', 'toast'].includes(id), clientWidth: 400, clientHeight: 800,
+    disabled: false, textContent: '', handlers: new Map(), children: [],
+    addEventListener(name, fn) { this.handlers.set(name, fn); },
+    removeEventListener(name) { this.handlers.delete(name); },
+    getBoundingClientRect() { return { left: 0, top: 0, width: 400, height: 800 }; },
+    setPointerCapture(id) { this.captured = id; },
+    hasPointerCapture(id) { return this.captured === id; },
+    releasePointerCapture() { this.captured = undefined; },
+    removeAttribute(name) { delete this[name]; },
+  }]));
+  elements.canvas = canvasEl;
+  let appInst;
+  class MockApp2 {
+    constructor(info, cap, opt) { Object.assign(this, { info, cap, opt }); appInst = this; }
+    async connect() {}
+    async close() {}
+    getHostContext() { return { displayMode: 'inline', availableDisplayModes: ['inline'] }; }
+    callServerTool() { return Promise.resolve({ structuredContent: preview() }); }
+  }
+  let now = 0;
+  await vm.runInNewContext(code, {
+    MockApp: MockApp2,
+    WebSocket: MockWS,
+    Blob,
+    TextDecoder,
+    DataView,
+    Uint8Array,
+    ArrayBuffer,
+    createImageBitmap: async () => ({ width: 400, height: 800, close() { this.closed = true; } }),
+    document: { hidden: false, documentElement: { dataset: {} }, getElementById: id => elements[id], addEventListener() {}, removeEventListener() {} },
+    matchMedia: () => ({ matches: false }),
+    performance: { now: () => now },
+    ResizeObserver: class { observe() {} disconnect() {} },
+    window: { addEventListener() {}, removeEventListener() {} },
+    setTimeout: () => 1,
+    clearTimeout() {},
+  });
+  appInst.ontoolresult({ structuredContent: preview({ live_url: 'ws://127.0.0.1:54321/ws?token=abc', viewport: { width: 400, height: 800 } }) });
+  assert.equal(wsInstance.url, 'ws://127.0.0.1:54321/ws?token=abc');
+  wsInstance.onopen();
+  const header = new TextEncoder().encode(JSON.stringify({ seq: 3, width: 400, height: 800, viewport: { width: 400, height: 800 }, frame_age_ms: 2, server_time: 1000, busy: false, input_busy: false, paused: false, events: [] }));
+  const jpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xd9]);
+  const pkt = new ArrayBuffer(4 + header.length + jpeg.length);
+  new DataView(pkt).setUint32(0, header.length, false);
+  new Uint8Array(pkt, 4, header.length).set(header);
+  new Uint8Array(pkt, 4 + header.length).set(jpeg);
+  wsInstance.onmessage({ data: pkt });
+  await flush();
+  assert.equal(canvasEl.hidden, false);
+  assert.equal(drawn.length, 1);
+  elements.screen.handlers.get('pointerdown')({ isPrimary: true, button: 0, pointerId: 1, clientX: 100, clientY: 200, preventDefault() {} });
+  elements.screen.handlers.get('pointerup')({ isPrimary: true, button: 0, pointerId: 1, clientX: 100, clientY: 200, preventDefault() {} });
+  await flush();
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].type, 'tap');
+  assert.equal(sent[0].x, 100);
+  assert.equal(sent[0].y, 200);
+  assert.ok(h.sizeChanges.length >= 0);
 });

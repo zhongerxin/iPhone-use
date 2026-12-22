@@ -16,6 +16,7 @@ type Gesture = {
 type Preview = {
   server_time: number;
   stream_id?: string;
+  live_url?: string;
   frame: Frame | null;
   frame_available?: boolean;
   frame_age_ms?: number | null;
@@ -38,6 +39,8 @@ const root = document.getElementById('app')!;
 const device = document.getElementById('device')!;
 const screen = document.getElementById('screen')!;
 const image = document.getElementById('image')! as HTMLImageElement;
+const canvas = document.getElementById('canvas') as HTMLCanvasElement | null;
+const ctx = canvas?.getContext?.('2d', { alpha: false }) ?? null;
 const emptyState = document.getElementById('empty-state')!;
 const emptyText = document.getElementById('empty-state-text')!;
 const cursor = document.getElementById('cursor')!;
@@ -71,12 +74,28 @@ let failures = 0;
 let serviceUnavailable = false;
 const cursorEffects = new Set<CursorEffect>();
 let requestedFullscreen = false;
+let lastInlineHeight = 0;
 let connecting: Promise<void> | undefined;
 let suspended = false;
 let lastGoodFrame: { source: string; size: Size } | undefined;
 let acting = false;
 let toastTimer: ReturnType<typeof setTimeout> | undefined;
+let liveUrl: string | undefined;
+let liveWs: WebSocket | undefined;
+let liveConnected = false;
+let liveEverOpened = false;
+let liveBlocked = false;
+let wsReconnectTimer: ReturnType<typeof setTimeout> | undefined;
+let wsCmdId = 0;
+const wsPending = new Map<number, { resolve: (v: Record<string, unknown>) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> }>();
+let wsActing = false;
+let queuedWsGesture: Record<string, unknown> | undefined;
+let decoding = false;
+let pendingBinary: { bytes: ArrayBuffer; width: number; height: number; seq: number; generation: number } | undefined;
+let activeObjectUrl: string | undefined;
+const textDecoder = typeof TextDecoder === 'function' ? new TextDecoder() : undefined;
 const FRAME_INTERVAL = 250;
+const FAST_POLL_INTERVAL = 50;
 const REQUEST_TIMEOUT = 3000;
 // A screenshot or Home may queue behind the phone operation already running.
 const ACTION_TIMEOUT = 12000;
@@ -138,14 +157,16 @@ function syncTools() {
   tools.home.disabled = tools.screenshot.disabled = acting || paused;
 }
 
+const hasVisualFrame = () => !!image.src || (!!canvas && !canvas.hidden);
+
 function showEmpty(state: EmptyState) {
   emptyState.dataset.state = state;
   emptyText.textContent = EMPTY_TEXT[state];
 }
 
 function setLive(state: LiveState) {
-  if (!image.src) showEmpty(state === 'paused' ? 'paused' : state === 'offline' ? 'offline' : 'connecting');
-  if (state !== 'paused' && image.src) emptyState.hidden = true;
+  if (!hasVisualFrame()) showEmpty(state === 'paused' ? 'paused' : state === 'offline' ? 'offline' : 'connecting');
+  if (state !== 'paused' && hasVisualFrame()) emptyState.hidden = true;
   if (root.dataset.live === state) return;
   root.dataset.live = state;
   liveText.textContent = LIVE_TEXT[state];
@@ -165,6 +186,19 @@ function applyTheme(theme: unknown) {
   if (theme === 'light' || theme === 'dark') document.documentElement.dataset.theme = theme;
 }
 
+function syncInlineSize(context?: ReturnType<App['getHostContext']>) {
+  if (context?.displayMode !== 'inline' || context?.availableDisplayModes?.includes('fullscreen')) return;
+  const dims = context?.containerDimensions;
+  const maxHeight = dims && 'maxHeight' in dims ? dims.maxHeight : undefined;
+  if (typeof maxHeight !== 'number' || !Number.isFinite(maxHeight) || maxHeight <= 0) return;
+  const height = Math.min(Math.round(maxHeight), 640);
+  if (height === lastInlineHeight) return;
+  lastInlineHeight = height;
+  // Inline-only surfaces start compact until the view reports a usable height;
+  // side-pane and global views fill their container and ignore reported sizes.
+  void app.sendSizeChanged?.({ height })?.catch(() => {});
+}
+
 function finishCursor(effect: CursorEffect) {
   if (!cursorEffects.delete(effect)) return;
   effect.animation?.cancel();
@@ -180,9 +214,15 @@ function hideCursor() {
 function clearFrame(resetOperating = true) {
   const hadDimensions = !!dimensions;
   frameGeneration++;
+  pendingBinary = undefined;
   hideCursor();
+  if (activeObjectUrl && typeof URL === 'function' && typeof URL.revokeObjectURL === 'function') {
+    URL.revokeObjectURL(activeObjectUrl);
+    activeObjectUrl = undefined;
+  }
   image.removeAttribute('src');
   image.hidden = true;
+  if (canvas) canvas.hidden = true;
   emptyState.hidden = false;
   device.hidden = screen.hidden = disposed;
   dimensions = undefined;
@@ -244,6 +284,7 @@ function fitFrame() {
   // The stage is what remains between the status pill and the toolbar.
   const width = stage.clientWidth;
   const height = stage.clientHeight;
+  if (width <= 0 || height <= 0) return;
   const shortSide = Math.min(size.width, size.height);
   const bezel = shortSide * .024;
   const inset = deviceAppearance === 'plain' ? 0 : bezel;
@@ -275,7 +316,7 @@ function pointStyle(point: Point, size: Size) {
 }
 
 function showGesture(gesture: Gesture) {
-  if (screen.hidden || image.hidden) return;
+  if (screen.hidden || (image.hidden && (!canvas || canvas.hidden))) return;
   const size = validSize(gesture.viewport) ? gesture.viewport : viewport;
   if (!size) return;
   if (dimensions && Math.abs((size.width / size.height) / (dimensions.width / dimensions.height) - 1) > .08) return;
@@ -330,6 +371,13 @@ function showGesture(gesture: Gesture) {
 function consume(value: unknown) {
   if (disposed || !value || typeof value !== 'object') return;
   const preview = value as Partial<Preview>;
+  if (typeof preview.live_url === 'string' && preview.live_url.startsWith('ws://127.0.0.1:')) {
+    if (preview.live_url !== liveUrl) {
+      liveUrl = preview.live_url;
+      liveBlocked = false;
+    }
+    if (visible() && !liveWs && !liveBlocked) connectLive(liveUrl);
+  }
   let nextAppearance = deviceAppearance;
   if (typeof preview.service_ready === 'boolean') serviceUnavailable = !preview.service_ready;
   if (typeof preview.stream_id === 'string' && preview.stream_id !== streamId) {
@@ -361,6 +409,8 @@ function consume(value: unknown) {
     // Freeze the already displayed page underneath the handoff overlay. Invalidate
     // older requests and input freshness; resume must fetch a frame again.
     frameGeneration++;
+    pendingBinary = undefined;
+    queuedWsGesture = undefined;
     cancelPointer();
     retainFrame();
     decodedAt = freshUntil = -Infinity;
@@ -382,7 +432,7 @@ function consume(value: unknown) {
   if (preview.frame_available === false) {
     retainFrame();
     // The stream has no frame while USB capture starts; that is still connecting.
-    setLive(resuming && !serviceUnavailable ? 'connecting' : image.src || serviceUnavailable ? 'offline' : 'connecting');
+    setLive(resuming && !serviceUnavailable ? 'connecting' : hasVisualFrame() || serviceUnavailable ? 'offline' : 'connecting');
   } else if (preview.frame_available === true || preview.frame) {
     setLive('live');
   }
@@ -410,6 +460,7 @@ function consume(value: unknown) {
     };
     image.src = source;
     image.hidden = false;
+    if (canvas) canvas.hidden = true;
     emptyState.hidden = true;
     device.hidden = false;
     screen.hidden = false;
@@ -432,8 +483,211 @@ function consume(value: unknown) {
   }
 }
 
+function rejectWsPending(message: string) {
+  for (const [id, entry] of wsPending) {
+    clearTimeout(entry.timer);
+    entry.reject(new Error(message));
+    wsPending.delete(id);
+  }
+}
+
+function sendLiveCommand(payload: Record<string, unknown>, timeoutMs = ACTION_TIMEOUT): Promise<Record<string, unknown>> {
+  if (!liveWs || !liveConnected) return Promise.reject(new Error('live disconnected'));
+  const id = ++wsCmdId;
+  return new Promise((resolve, reject) => {
+    const t = setTimeout(() => {
+      wsPending.delete(id);
+      reject(new Error('live command timeout'));
+    }, timeoutMs);
+    wsPending.set(id, { resolve, reject, timer: t });
+    try {
+      liveWs!.send(JSON.stringify({ ...payload, id }));
+    } catch (err) {
+      clearTimeout(t);
+      wsPending.delete(id);
+      reject(err instanceof Error ? err : new Error('live send failed'));
+    }
+  });
+}
+
+async function drainBinaryFrames() {
+  if (decoding) return;
+  decoding = true;
+  try {
+    while (pendingBinary && !disposed && root.dataset.live !== 'paused') {
+      const current = pendingBinary;
+      pendingBinary = undefined;
+      if (current.generation !== frameGeneration) continue;
+      const blob = new Blob([current.bytes], { type: 'image/jpeg' });
+      if (canvas && ctx && typeof createImageBitmap === 'function') {
+        const bitmap = await createImageBitmap(blob);
+        try {
+          if (disposed || current.generation !== frameGeneration || root.dataset.live === 'paused') continue;
+          const w = bitmap.width || current.width;
+          const h = bitmap.height || current.height;
+          if (canvas.width !== w || canvas.height !== h) {
+            canvas.width = w;
+            canvas.height = h;
+          }
+          if (!dimensions || dimensions.width !== w || dimensions.height !== h) {
+            dimensions = { width: w, height: h };
+            fitFrame();
+          }
+          ctx.drawImage(bitmap, 0, 0);
+          canvas.hidden = false;
+          image.hidden = true;
+          emptyState.hidden = true;
+          device.hidden = false;
+          screen.hidden = false;
+          decodedAt = performance.now();
+          failedFrame = false;
+        } finally {
+          bitmap.close();
+        }
+      } else if (typeof URL === 'function' && typeof URL.createObjectURL === 'function') {
+        const nextUrl = URL.createObjectURL(blob);
+        const prevUrl = activeObjectUrl;
+        activeObjectUrl = nextUrl;
+        if (!dimensions || dimensions.width !== current.width || dimensions.height !== current.height) {
+          dimensions = { width: current.width, height: current.height };
+          fitFrame();
+        }
+        const gen = current.generation;
+        image.onload = () => {
+          if (prevUrl) URL.revokeObjectURL(prevUrl);
+          if (disposed || gen !== frameGeneration) return;
+          decodedAt = performance.now();
+          failedFrame = false;
+        };
+        image.src = nextUrl;
+        image.hidden = false;
+        if (canvas) canvas.hidden = true;
+        emptyState.hidden = true;
+        device.hidden = false;
+        screen.hidden = false;
+      }
+    }
+  } catch {
+    failedFrame = true;
+  } finally {
+    decoding = false;
+    if (pendingBinary && !disposed && root.dataset.live !== 'paused') {
+      void drainBinaryFrames();
+    }
+  }
+}
+
+function handleBinaryPacket(buffer: ArrayBuffer) {
+  if (disposed || buffer.byteLength < 8 || !textDecoder) return;
+  const headerLen = new DataView(buffer, 0, 4).getUint32(0, false);
+  if (headerLen <= 0 || 4 + headerLen >= buffer.byteLength) return;
+  let meta: Partial<Preview> & { seq?: number; width?: number; height?: number };
+  try {
+    meta = JSON.parse(textDecoder.decode(new Uint8Array(buffer, 4, headerLen)));
+  } catch {
+    return;
+  }
+  const seq = typeof meta.seq === 'number' ? meta.seq : 0;
+  const width = typeof meta.width === 'number' ? meta.width : 0;
+  const height = typeof meta.height === 'number' ? meta.height : 0;
+  consume({ ...meta, frame: null, frame_available: true });
+  if (meta.paused === true || root.dataset.live === 'paused') return;
+  if (seq > 0) {
+    frameSeq = seq;
+    serviceUnavailable = false;
+    root.dataset.frameSeq = String(seq);
+  }
+  if (width > 0 && height > 0) {
+    pendingBinary = { bytes: buffer.slice(4 + headerLen), width, height, seq, generation: frameGeneration };
+    void drainBinaryFrames();
+  }
+  void recoverViewport();
+}
+
+function disconnectLive(clearUrl = false) {
+  if (wsReconnectTimer) { clearTimeout(wsReconnectTimer); wsReconnectTimer = undefined; }
+  const ws = liveWs;
+  liveWs = undefined;
+  liveConnected = false;
+  wsActing = false;
+  queuedWsGesture = undefined;
+  rejectWsPending('live disconnected');
+  if (ws) {
+    ws.onopen = ws.onmessage = ws.onerror = ws.onclose = null;
+    try { ws.close(); } catch { /* ignore */ }
+  }
+  if (clearUrl) liveUrl = undefined;
+}
+
+function connectLive(url: string) {
+  if (disposed || !visible() || typeof WebSocket !== 'function' || liveWs) return;
+  let ws: WebSocket;
+  try {
+    ws = new WebSocket(url);
+  } catch {
+    liveBlocked = true;
+    return;
+  }
+  ws.binaryType = 'arraybuffer';
+  liveWs = ws;
+  let opened = false;
+  ws.onopen = () => {
+    if (liveWs !== ws || disposed) { try { ws.close(); } catch {} return; }
+    opened = true;
+    liveConnected = true;
+    liveEverOpened = true;
+    failures = 0;
+    if (timer) { clearTimeout(timer); timer = undefined; }
+  };
+  ws.onmessage = (event) => {
+    if (liveWs !== ws || disposed) return;
+    if (event.data instanceof ArrayBuffer) {
+      handleBinaryPacket(event.data);
+      return;
+    }
+    if (typeof event.data !== 'string') return;
+    let msg: Record<string, unknown>;
+    try { msg = JSON.parse(event.data); } catch { return; }
+    if (msg.type === 'state') {
+      consume(msg);
+      void recoverViewport();
+    } else if (msg.type === 'ack') {
+      const id = typeof msg.id === 'number' ? msg.id : -1;
+      const entry = wsPending.get(id);
+      if (entry) {
+        wsPending.delete(id);
+        clearTimeout(entry.timer);
+        entry.resolve(msg);
+      }
+    }
+  };
+  const onDrop = () => {
+    if (liveWs !== ws) return;
+    liveWs = undefined;
+    liveConnected = false;
+    wsActing = false;
+    queuedWsGesture = undefined;
+    rejectWsPending('live closed');
+    if (!opened && !liveEverOpened) {
+      // Host CSP or environment does not permit loopback WS; fall back silently to MCP polling.
+      liveBlocked = true;
+    }
+    if (!disposed && visible()) {
+      schedule(250);
+      if (!liveBlocked && liveUrl && !wsReconnectTimer) {
+        wsReconnectTimer = setTimeout(() => {
+          wsReconnectTimer = undefined;
+          if (!disposed && visible() && liveUrl && !liveWs) connectLive(liveUrl);
+        }, 1200);
+      }
+    }
+  };
+  ws.onerror = () => { /* onclose handles cleanup */ };
+  ws.onclose = onDrop;
+}
+
 function schedule(delay: number) {
-  if (!visible() || timer) return;
+  if (!visible() || timer || liveConnected) return;
   timer = setTimeout(() => {
     timer = undefined;
     void poll();
@@ -441,7 +695,7 @@ function schedule(delay: number) {
 }
 
 async function poll() {
-  if (!visible() || inFlight) return;
+  if (!visible() || inFlight || liveConnected) return;
   inFlight = true;
   const started = performance.now();
   let nextDelay = FRAME_INTERVAL;
@@ -459,8 +713,9 @@ async function poll() {
     await recoverViewport();
     failures = 0;
     const preview = result.structuredContent as Partial<Preview> | undefined;
+    const baseInterval = liveUrl ? FAST_POLL_INTERVAL : FRAME_INTERVAL;
     nextDelay = preview?.paused || preview?.frame_available === false
-      ? 1000 : Math.max(0, FRAME_INTERVAL - (performance.now() - started));
+      ? 1000 : Math.max(0, baseInterval - (performance.now() - started));
   } catch {
     failures += 1;
     nextDelay = Math.min(2000, 500 * failures);
@@ -483,6 +738,21 @@ async function act(name: ToolName) {
   tools[name].dataset.busy = 'true';
   syncTools();
   try {
+    if (liveConnected) {
+      const ack = await sendLiveCommand({ type: 'action', action: name }, ACTION_TIMEOUT);
+      const data = (ack.data ?? (ack.error ? { error: ack.error } : undefined)) as (Partial<Preview> & { service_ready?: boolean; error?: { code?: string } }) | undefined;
+      if (ack.ok !== true || data?.error) {
+        if (name === 'refresh' && !hasVisualFrame()) showEmpty(previousEmptyState);
+        notify(FAILED[data?.error?.code ?? ''] ?? '操作未完成，请重试', true);
+      } else {
+        if (name === 'refresh') {
+          liveBlocked = false;
+          consume(data);
+        }
+        notify(name === 'refresh' && data?.service_ready === false ? '未连接到手机，请确认连接后重试' : DONE[name], name === 'refresh' && data?.service_ready === false);
+      }
+      return;
+    }
     if (!ready) await connect();
     const result = await app.callServerTool({
       name: 'pua_screen_action',
@@ -490,18 +760,21 @@ async function act(name: ToolName) {
     }, { timeout: ACTION_TIMEOUT });
     const data = result.structuredContent as (Partial<Preview> & { service_ready?: boolean; error?: { code?: string } }) | undefined;
     if (result.isError || data?.error) {
-      if (name === 'refresh' && !image.src) showEmpty(previousEmptyState);
+      if (name === 'refresh' && !hasVisualFrame()) showEmpty(previousEmptyState);
       notify(FAILED[data?.error?.code ?? ''] ?? '操作未完成，请重试', true);
     } else {
       // A refresh answers with the new stream identity; take the next frame at once.
-      if (name === 'refresh') consume(data);
+      if (name === 'refresh') {
+        liveBlocked = false;
+        consume(data);
+      }
       notify(name === 'refresh' && data?.service_ready === false ? '未连接到手机，请确认连接后重试' : DONE[name], name === 'refresh' && data?.service_ready === false);
       if (timer) clearTimeout(timer);
       timer = undefined;
       schedule(0);
     }
   } catch {
-    if (name === 'refresh' && !image.src) showEmpty(previousEmptyState);
+    if (name === 'refresh' && !hasVisualFrame()) showEmpty(previousEmptyState);
     notify('操作未完成，请重试', true);
   } finally {
     acting = false;
@@ -513,30 +786,40 @@ async function act(name: ToolName) {
 let decodedAt = -Infinity;
 let freshUntil = -Infinity;
 let failedFrame = false;
-type PointerStart = { id: number; point: Point; client: Point; at: number; generation: number; stream?: string; size: Size; moved: boolean };
+type PointerStart = { id: number; point: Point; client: Point; at: number; generation: number; stream?: string; size: Size; moved: boolean; samples: [number, number, number][] };
 let pointer: PointerStart | undefined;
 let viewportRetryAt = -Infinity;
 async function recoverViewport() {
+  const needsViewport = validSize(dimensions) && (
+    (liveConnected && !validSize(viewport))
+    || (validSize(viewport) && Math.abs(dimensions.width / dimensions.height - viewport.width / viewport.height) >= .01)
+  );
   if (!visible() || acting || root.dataset.live !== 'live' || root.dataset.inputBusy === 'true'
-      || !validSize(dimensions) || !validSize(viewport)
-      || Math.abs(dimensions.width / dimensions.height - viewport.width / viewport.height) < .01
-      || performance.now() < viewportRetryAt) return;
+      || !needsViewport || performance.now() < viewportRetryAt) return;
   // A rotated MJPEG frame can arrive without any phone tool updating the cached viewport.
   // Refresh only on mismatch; failures are throttled and never replay a gesture.
   viewportRetryAt = performance.now() + 2000;
   const generation = frameGeneration, stream = streamId;
   try {
-    const result = await app.callServerTool({
-      name: 'pua_screen_action', arguments: { action: 'viewport' },
-    }, { timeout: ACTION_TIMEOUT });
-    const data = result.structuredContent as Partial<Preview> | undefined;
-    if (visible() && generation === frameGeneration && stream === streamId
-        && !result.isError && validSize(data?.viewport)) viewport = data.viewport;
+    let nextViewport: Size | undefined;
+    if (liveConnected) {
+      const ack = await sendLiveCommand({ type: 'action', action: 'viewport' }, ACTION_TIMEOUT);
+      const data = ack.data as Partial<Preview> | undefined;
+      if (ack.ok === true && validSize(data?.viewport)) nextViewport = data.viewport;
+    } else {
+      const result = await app.callServerTool({
+        name: 'pua_screen_action', arguments: { action: 'viewport' },
+      }, { timeout: ACTION_TIMEOUT });
+      const data = result.structuredContent as Partial<Preview> | undefined;
+      if (!result.isError && validSize(data?.viewport)) nextViewport = data.viewport;
+    }
+    if (visible() && generation === frameGeneration && stream === streamId && validSize(nextViewport)) viewport = nextViewport;
   } catch { /* Keep input disabled until geometry can be verified by a later poll. */ }
 }
 function canPoint() {
-  return visible() && !acting && root.dataset.live === 'live' && root.dataset.inputBusy !== 'true'
-    && !failedFrame && !image.hidden && !!image.src && validSize(viewport) && validSize(dimensions)
+  const busy = liveConnected ? false : acting;
+  return visible() && !busy && root.dataset.live === 'live' && root.dataset.inputBusy !== 'true'
+    && !failedFrame && hasVisualFrame() && validSize(viewport) && validSize(dimensions)
     && Number.isFinite(decodedAt) && performance.now() < freshUntil
     && Math.abs(dimensions.width / dimensions.height - viewport.width / viewport.height) < .01;
 }
@@ -562,11 +845,23 @@ function pointerDown(event: PointerEvent) {
   if (!point || !viewport) return;
   event.preventDefault();
   pointer = { id: event.pointerId, point, client: { x: event.clientX, y: event.clientY },
-    at: performance.now(), generation: frameGeneration, stream: streamId, size: { ...viewport }, moved: false };
+    at: performance.now(), generation: frameGeneration, stream: streamId, size: { ...viewport }, moved: false,
+    samples: [[point.x, point.y, 0]] };
   screen.setPointerCapture(event.pointerId);
 }
 function pointerMove(event: PointerEvent) {
-  if (pointer?.id === event.pointerId && Math.hypot(event.clientX - pointer.client.x, event.clientY - pointer.client.y) > 6) pointer.moved = true;
+  if (pointer?.id !== event.pointerId) return;
+  if (Math.hypot(event.clientX - pointer.client.x, event.clientY - pointer.client.y) > 6) pointer.moved = true;
+  if (liveConnected && pointer.samples.length < 31) {
+    const pt = pointerPoint(event);
+    if (pt) {
+      const elapsed = (performance.now() - pointer.at) / 1000;
+      const last = pointer.samples[pointer.samples.length - 1];
+      if (elapsed - last[2] >= 0.012 && Math.hypot(pt.x - last[0], pt.y - last[1]) >= 3) {
+        pointer.samples.push([pt.x, pt.y, elapsed]);
+      }
+    }
+  }
 }
 function pointerUp(event: PointerEvent) {
   const start = pointer;
@@ -579,9 +874,61 @@ function pointerUp(event: PointerEvent) {
   // Long presses and looped drags are deliberately not converted into surprise taps.
   if (!start.moved && performance.now() - start.at > 700) return;
   if (start.moved && Math.hypot(end.x - start.point.x, end.y - start.point.y) < 3) return;
+  if (liveConnected) {
+    if (!start.moved) {
+      void sendLiveGesture({ type: 'tap', x: start.point.x, y: start.point.y,
+        width: start.size.width, height: start.size.height, duration: 0.02 });
+    } else {
+      const rawElapsed = Math.max(0.05, (performance.now() - start.at) / 1000);
+      const targetDur = Math.max(0.05, Math.min(0.32, rawElapsed));
+      const samples = start.samples.slice();
+      const last = samples[samples.length - 1];
+      if (Math.hypot(end.x - last[0], end.y - last[1]) >= 1) samples.push([end.x, end.y, rawElapsed]);
+      const maxT = samples[samples.length - 1][2] || rawElapsed;
+      const scale = targetDur / Math.max(0.001, maxT);
+      const points = samples.map(([px, py, t], idx) => [px, py, idx === 0 ? 0 : Math.max(0.005, t * scale)]);
+      void sendLiveGesture({ type: 'drag', points, width: start.size.width, height: start.size.height });
+    }
+    return;
+  }
   void sendPointer({ action: start.moved ? 'drag' : 'tap', x: start.point.x, y: start.point.y,
     width: start.size.width, height: start.size.height,
     ...(start.moved ? { to_x: end.x, to_y: end.y, duration: Math.max(.05, Math.min(1, (performance.now() - start.at) / 1000)) } : {}) });
+}
+async function sendLiveGesture(payload: Record<string, unknown>) {
+  if (wsActing) {
+    // Keep at most one latest pending gesture so rapid clicks/scrolls chain seamlessly.
+    queuedWsGesture = payload;
+    return;
+  }
+  wsActing = true;
+  let current: Record<string, unknown> | undefined = payload;
+  try {
+    while (current && liveConnected && !disposed && root.dataset.live === 'live') {
+      const nextPayload = current;
+      current = undefined;
+      try {
+        const ack = await sendLiveCommand(nextPayload, ACTION_TIMEOUT);
+        const err = ack.error as { code?: string; uncertain?: boolean } | undefined;
+        if (ack.ok !== true || err) {
+          notify(err?.uncertain ? '操作结果不确定，请查看手机后再操作' : FAILED[err?.code ?? ''] ?? '操作未完成，请查看手机状态', true);
+          queuedWsGesture = undefined;
+          break;
+        }
+      } catch {
+        notify('操作结果不确定，请查看手机后再操作', true);
+        queuedWsGesture = undefined;
+        break;
+      }
+      if (queuedWsGesture) {
+        current = queuedWsGesture;
+        queuedWsGesture = undefined;
+      }
+    }
+  } finally {
+    wsActing = false;
+    queuedWsGesture = undefined;
+  }
 }
 async function sendPointer(args: Record<string, string | number>) {
   acting = true;
@@ -609,7 +956,8 @@ let wheelConsumed = false;
 let wheelGeneration = 0;
 function wheel(event: WheelEvent) {
   const now = performance.now();
-  if (now - wheelAt > 180) {
+  const burstGap = liveConnected ? 70 : 180;
+  if (now - wheelAt > burstGap) {
     wheelX = wheelY = 0;
     wheelConsumed = false;
     wheelGeneration = frameGeneration;
@@ -626,17 +974,30 @@ function wheel(event: WheelEvent) {
   if (!Number.isFinite(event.deltaX) || !Number.isFinite(event.deltaY)) { wheelConsumed = true; return; }
   wheelX += event.deltaX * unit;
   wheelY += event.deltaY * unit;
-  if (Math.max(Math.abs(wheelX), Math.abs(wheelY)) < 24) return;
+  const threshold = liveConnected ? 20 : 24;
+  if (Math.max(Math.abs(wheelX), Math.abs(wheelY)) < threshold) return;
   wheelConsumed = true;
   const horizontal = Math.abs(wheelX) > Math.abs(wheelY);
   const size = viewport;
+  if (liveConnected) {
+    const dx = horizontal ? -Math.sign(wheelX) * Math.min(size.width * .72, Math.max(140, Math.abs(wheelX) * 1.8)) : 0;
+    const dy = horizontal ? 0 : -Math.sign(wheelY) * Math.min(size.height * .65, Math.max(180, Math.abs(wheelY) * 1.6));
+    wheelX = wheelY = 0;
+    void sendLiveGesture({
+      type: 'drag',
+      fromX: size.width / 2 - dx / 2, fromY: size.height / 2 - dy / 2,
+      toX: size.width / 2 + dx / 2, toY: size.height / 2 + dy / 2,
+      width: size.width, height: size.height, duration: 0.07,
+    }).then(() => { wheelConsumed = false; });
+    return;
+  }
   // Positive wheel delta scrolls content forward: the finger travels up/left.
   // Use the center so hovering near an edge cannot clip the phone gesture.
   const dx = horizontal ? -Math.sign(wheelX) * size.width * .65 : 0;
   const dy = horizontal ? 0 : -Math.sign(wheelY) * size.height * .45;
   void sendPointer({ action: 'drag', x: size.width / 2 - dx / 2, y: size.height / 2 - dy / 2,
     to_x: size.width / 2 + dx / 2, to_y: size.height / 2 + dy / 2,
-    width: size.width, height: size.height, duration: .15 });
+    width: size.width, height: size.height, duration: .08 });
 }
 screen.addEventListener('wheel', wheel, { passive: false });
 const pointerHandlers = { pointerdown: pointerDown, pointermove: pointerMove, pointerup: pointerUp,
@@ -655,10 +1016,12 @@ function visibilityChanged() {
   cancelPointer();
   root.dataset.pageVisible = String(visible());
   if (!visible()) {
+    disconnectLive(false);
     if (timer) clearTimeout(timer);
     timer = undefined;
     retainFrame();
   } else {
+    if (liveUrl && !liveBlocked) connectLive(liveUrl);
     if (timer) clearTimeout(timer);
     timer = undefined;
     schedule(0);
@@ -702,6 +1065,7 @@ function dispose() {
   if (disposed) return;
   disposed = true;
   ready = false;
+  disconnectLive(true);
   root.dataset.pageVisible = 'false';
   if (timer) clearTimeout(timer);
   timer = undefined;
@@ -724,10 +1088,14 @@ app.ontoolresult = (result) => {
   if (!result.isError) consume(result.structuredContent);
   schedule(0);
 };
-app.onhostcontextchanged = (context) => { applyTheme(context?.theme); };
+app.onhostcontextchanged = (context) => {
+  applyTheme(context?.theme);
+  syncInlineSize({ ...app.getHostContext(), ...context });
+};
 app.onteardown = async () => { dispose(); return {}; };
 app.onclose = () => {
   ready = false;
+  lastInlineHeight = 0;
   retainFrame();
   schedule(1000);
 };
@@ -746,6 +1114,7 @@ async function initialize() {
   ready = true;
   const context = app.getHostContext();
   applyTheme(context?.theme);
+  syncInlineSize(context);
   if (!requestedFullscreen && context?.displayMode !== 'fullscreen'
       && context?.availableDisplayModes?.includes('fullscreen')) {
     requestedFullscreen = true;

@@ -41,8 +41,8 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:transparent
 #device[data-orientation="landscape"] .volume-down{left:32%;width:6.4%}
 #device[data-orientation="landscape"] .power-button{left:26%;right:auto;top:auto;bottom:calc(var(--bezel) * -.22);width:10.4%;background:linear-gradient(180deg,#5e5c59,#aaa7a1 45%,#5a5956)}
 #device[data-orientation="landscape"] .receiver{left:calc(var(--bezel) * .36);top:50%;width:calc(var(--bezel) * .19);height:15%;transform:translateY(-50%)}
-#image{position:relative;z-index:1;display:block;width:100%;height:100%;object-fit:contain;user-select:none;pointer-events:none}
-#image[hidden],#empty-state[hidden]{display:none}
+#image,#canvas{position:relative;z-index:1;display:block;width:100%;height:100%;object-fit:contain;user-select:none;pointer-events:none}
+#image[hidden],#canvas[hidden],#empty-state[hidden]{display:none}
 #empty-state{position:absolute;inset:0;z-index:1;display:grid;place-items:center;background:radial-gradient(ellipse at 12% 0%,#ffffff08,transparent 56%),linear-gradient(145deg,#16171a,#090a0c 48%,#050609);color:#a9abb0;user-select:none}
 .empty-state-content{display:flex;align-items:center;justify-content:center;max-width:calc(100% - 32px)}
 #empty-state-text{position:absolute;width:1px;height:1px;padding:0;overflow:hidden;clip-path:inset(50%);white-space:nowrap}

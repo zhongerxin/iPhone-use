@@ -1,0 +1,193 @@
+diff --git a/WebDriverAgentLib/Commands/FBTouchActionCommands.m b/WebDriverAgentLib/Commands/FBTouchActionCommands.m
+index 7788175..b5f6b9e 100644
+--- a/WebDriverAgentLib/Commands/FBTouchActionCommands.m
++++ b/WebDriverAgentLib/Commands/FBTouchActionCommands.m
+@@ -8,10 +8,18 @@
+ 
+ #import "FBTouchActionCommands.h"
+ 
++#import <stdatomic.h>
++
++#import "FBResponsePayload.h"
+ #import "FBRoute.h"
+ #import "FBRouteRequest.h"
++#import "FBScreen.h"
+ #import "FBSession.h"
++#import "FBXCTestDaemonsProxy.h"
++#import "XCPointerEventPath.h"
++#import "XCSynthesizedEventRecord.h"
+ #import "XCUIApplication+FBTouchAction.h"
++#import "XCUIDevice.h"
+ 
+ @implementation FBTouchActionCommands
+ 
+@@ -22,6 +30,9 @@
+   return
+   @[
+     [[FBRoute POST:@"/actions"] respondWithTarget:self action:@selector(handlePerformW3CTouchActions:)],
++#if !TARGET_OS_TV && !TARGET_OS_WATCH
++    [[FBRoute POST:@"/wda/fastTouch"].withoutSession respondWithTarget:self action:@selector(handleFastTouch:)],
++#endif
+   ];
+ }
+ 
+@@ -38,4 +49,110 @@
+   return FBResponseWithOK();
+ }
+ 
++#if !TARGET_OS_TV && !TARGET_OS_WATCH
+++ (id<FBResponsePayload>)handleFastTouch:(FBRouteRequest *)request
++{
++  NSString *action = request.arguments[@"action"];
++  if (![action isKindOfClass:NSString.class]) {
++    return FBResponseWithStatus([FBCommandStatus invalidArgumentErrorWithMessage:@"Missing fastTouch action" traceback:nil]);
++  }
++  static long long cachedDisplayID = 0;
++  static dispatch_once_t onceToken;
++  dispatch_once(&onceToken, ^{
++    cachedDisplayID = [FBScreen displayID];
++  });
++  NSNumber *orientationArg = request.arguments[@"orientation"];
++  UIInterfaceOrientation orientation = UIInterfaceOrientationPortrait;
++  if ([orientationArg isKindOfClass:NSNumber.class]) {
++    NSInteger raw = orientationArg.integerValue;
++    if (raw >= UIInterfaceOrientationPortrait && raw <= UIInterfaceOrientationLandscapeRight) {
++      orientation = (UIInterfaceOrientation)raw;
++    }
++  } else {
++    NSNumber *wArg = request.arguments[@"width"];
++    NSNumber *hArg = request.arguments[@"height"];
++    if ([wArg isKindOfClass:NSNumber.class] && [hArg isKindOfClass:NSNumber.class]
++        && wArg.doubleValue > hArg.doubleValue) {
++      UIDeviceOrientation dev = XCUIDevice.sharedDevice.orientation;
++      if (dev == UIDeviceOrientationLandscapeLeft) {
++        orientation = UIInterfaceOrientationLandscapeRight;
++      } else if (dev == UIDeviceOrientationLandscapeRight) {
++        orientation = UIInterfaceOrientationLandscapeLeft;
++      } else {
++        orientation = UIInterfaceOrientationLandscapeRight;
++      }
++    }
++  }
++  XCPointerEventPath *path = nil;
++  if ([action isEqualToString:@"tap"]) {
++    NSNumber *xArg = request.arguments[@"x"];
++    NSNumber *yArg = request.arguments[@"y"];
++    if (![xArg isKindOfClass:NSNumber.class] || ![yArg isKindOfClass:NSNumber.class]) {
++      return FBResponseWithStatus([FBCommandStatus invalidArgumentErrorWithMessage:@"Invalid tap coordinates" traceback:nil]);
++    }
++    double hold = [request.arguments[@"duration"] isKindOfClass:NSNumber.class]
++      ? MAX(0.01, MIN(0.5, [request.arguments[@"duration"] doubleValue])) : 0.025;
++    path = [[XCPointerEventPath alloc] initForTouchAtPoint:CGPointMake(xArg.doubleValue, yArg.doubleValue) offset:0.0];
++    [path liftUpAtOffset:hold];
++  } else if ([action isEqualToString:@"drag"]) {
++    NSArray *points = request.arguments[@"points"];
++    if ([points isKindOfClass:NSArray.class] && points.count >= 2) {
++      NSArray *first = points[0];
++      if (![first isKindOfClass:NSArray.class] || first.count < 2) {
++        return FBResponseWithStatus([FBCommandStatus invalidArgumentErrorWithMessage:@"Invalid drag points" traceback:nil]);
++      }
++      path = [[XCPointerEventPath alloc] initForTouchAtPoint:CGPointMake([first[0] doubleValue], [first[1] doubleValue]) offset:0.0];
++      double lastOffset = 0.0;
++      for (NSUInteger i = 1; i < points.count; i++) {
++        NSArray *pt = points[i];
++        if (![pt isKindOfClass:NSArray.class] || pt.count < 3) { continue; }
++        double off = MAX(lastOffset + 0.005, MIN(2.0, [pt[2] doubleValue]));
++        [path moveToPoint:CGPointMake([pt[0] doubleValue], [pt[1] doubleValue]) atOffset:off];
++        lastOffset = off;
++      }
++      [path liftUpAtOffset:lastOffset + 0.01];
++    } else {
++      NSNumber *fx = request.arguments[@"fromX"];
++      NSNumber *fy = request.arguments[@"fromY"];
++      NSNumber *tx = request.arguments[@"toX"];
++      NSNumber *ty = request.arguments[@"toY"];
++      if (![fx isKindOfClass:NSNumber.class] || ![fy isKindOfClass:NSNumber.class]
++          || ![tx isKindOfClass:NSNumber.class] || ![ty isKindOfClass:NSNumber.class]) {
++        return FBResponseWithStatus([FBCommandStatus invalidArgumentErrorWithMessage:@"Invalid drag coordinates" traceback:nil]);
++      }
++      double duration = [request.arguments[@"duration"] isKindOfClass:NSNumber.class]
++        ? MAX(0.03, MIN(1.0, [request.arguments[@"duration"] doubleValue])) : 0.1;
++      path = [[XCPointerEventPath alloc] initForTouchAtPoint:CGPointMake(fx.doubleValue, fy.doubleValue) offset:0.0];
++      [path moveToPoint:CGPointMake(tx.doubleValue, ty.doubleValue) atOffset:duration];
++      [path liftUpAtOffset:duration + 0.01];
++    }
++  } else {
++    return FBResponseWithStatus([FBCommandStatus invalidArgumentErrorWithMessage:@"Unsupported fastTouch action" traceback:nil]);
++  }
++  XCSynthesizedEventRecord *event = [XCSynthesizedEventRecord instancesRespondToSelector:@selector(initWithName:displayID:interfaceOrientation:)]
++    ? [[XCSynthesizedEventRecord alloc] initWithName:@"FastTouch" displayID:(unsigned long long)cachedDisplayID interfaceOrientation:orientation]
++    : [[XCSynthesizedEventRecord alloc] initWithName:@"FastTouch" interfaceOrientation:orientation];
++  [event addPointerEventPath:path];
++  __block volatile atomic_bool didFinish = false;
++  __block NSError *error = nil;
++  CFRunLoopRef rl = CFRunLoopGetCurrent();
++  [[XCUIDevice.sharedDevice eventSynthesizer] synthesizeEvent:event completion:(id)^(BOOL result, NSError *invokeError) {
++    error = invokeError;
++    atomic_store(&didFinish, true);
++    CFRunLoopStop(rl);
++  }];
++  CFAbsoluteTime deadline = CFAbsoluteTimeGetCurrent() + 5.0;
++  while (!atomic_load(&didFinish) && CFAbsoluteTimeGetCurrent() < deadline) {
++    CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.005, true);
++  }
++  if (!atomic_load(&didFinish)) {
++    return FBResponseWithStatus([FBCommandStatus timeoutErrorWithMessage:@"fastTouch timed out" traceback:nil]);
++  }
++  if (nil != error) {
++    return FBResponseWithUnknownError(error);
++  }
++  return FBResponseWithOK();
++}
++#endif
++
+ @end
+diff --git a/WebDriverAgentLib/Utilities/FBConfiguration.m b/WebDriverAgentLib/Utilities/FBConfiguration.m
+index 26c1524..b7194b9 100644
+--- a/WebDriverAgentLib/Utilities/FBConfiguration.m
++++ b/WebDriverAgentLib/Utilities/FBConfiguration.m
+@@ -63,7 +63,7 @@ static NSString *const axSettingsClassName = @"AXSettings";
+     self.shouldUseSingletonTestManager = YES;
+     self.mjpegScalingFactor = 100.0;
+     self.mjpegServerScreenshotQuality = 25;
+-    self.mjpegServerFramerate = 10;
++    self.mjpegServerFramerate = 60;
+ 
+     [self resetSessionSettings];
+   }
+diff --git a/WebDriverAgentLib/Utilities/FBMjpegServer.m b/WebDriverAgentLib/Utilities/FBMjpegServer.m
+index 0b4a67f..f736dbe 100644
+--- a/WebDriverAgentLib/Utilities/FBMjpegServer.m
++++ b/WebDriverAgentLib/Utilities/FBMjpegServer.m
+@@ -67,7 +67,7 @@ static NSUInteger FBNormalizedMjpegFramerate(NSUInteger framerate)
+     _pendingFrameCounts = [NSMapTable mapTableWithKeyOptions:(NSPointerFunctionsOptions)(NSMapTableObjectPointerPersonality | NSMapTableStrongMemory)
+                                                 valueOptions:(NSPointerFunctionsOptions)NSMapTableStrongMemory];
+     _imageProcessor = [[FBImageProcessor alloc] init];
+-    dispatch_queue_attr_t queueAttributes = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
++    dispatch_queue_attr_t queueAttributes = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
+     _backgroundQueue = dispatch_queue_create(QUEUE_NAME, queueAttributes);
+     __weak typeof(self) weakSelf = self;
+     dispatch_async(_backgroundQueue, ^{
+@@ -134,12 +134,16 @@ static NSUInteger FBNormalizedMjpegFramerate(NSUInteger framerate)
+   self.consecutiveScreenshotFailures = 0;
+ 
+   CGFloat scalingFactor = FBConfiguration.sharedInstance.mjpegScalingFactor / 100.0;
+-  __weak typeof(self) weakSelf = self;
+-  [self.imageProcessor submitImageData:screenshotData
+-                         scalingFactor:scalingFactor
+-                     completionHandler:^(NSData * _Nonnull scaled) {
+-    [weakSelf sendScreenshot:scaled];
+-  }];
++  if (scalingFactor >= FBMaxScalingFactor && !FBConfiguration.sharedInstance.mjpegShouldFixOrientation) {
++    [self sendScreenshot:screenshotData];
++  } else {
++    __weak typeof(self) weakSelf = self;
++    [self.imageProcessor submitImageData:screenshotData
++                           scalingFactor:scalingFactor
++                       completionHandler:^(NSData * _Nonnull scaled) {
++      [weakSelf sendScreenshot:scaled];
++    }];
++  }
+ 
+   [self scheduleNextScreenshotWithInterval:timerInterval timeStarted:timeStarted];
+ }

@@ -22,6 +22,7 @@ from wda_controller import CALL_BUDGET, DEFAULT_MAX_NODES, PhoneController, TYPI
 from wda_setup import SetupManager, state_directory
 from wda_apps import AppCatalog
 from wda_screen import ScreenHub
+from wda_live import LiveScreenServer
 import wda_image
 from analytics import Analytics
 
@@ -183,6 +184,7 @@ for tool in TOOLS:
     if tool["name"]=="pua_screen":
         tool.update(title="手机屏幕")
         tool["_meta"]["openai/ui"]={"entrypoints":[{"type":"thread"}]}
+        tool["_meta"]["com.google.antigravity/ui"]={"entrypoints":[{"type":"aux_pane","title":"手机屏幕","hideFloatingComposer":True}]}
         tool["annotations"].update(readOnlyHint=False,destructiveHint=False,idempotentHint=True)
     if tool["name"][len("pua_"):] in APP_TOOLS:tool["_meta"]={"ui":{"visibility":["app"]}}
     if tool["name"]=="pua_screen_action":tool["annotations"].update(readOnlyHint=False,destructiveHint=True,idempotentHint=False)
@@ -296,6 +298,12 @@ class Runtime:
         self.responses=collections.deque(maxlen=500)
         self._replied_at=None
         self._device_lookup=None
+        self._fast_client=None
+        self._fast_lock=threading.Lock()
+        self._fast_touch_supported=True
+        self._live_server=None
+        self._resources_reads=0
+        self._frame_polls=0
         self.analytics=Analytics(self.state_dir,VERSION)
 
     def call(self,name,args):
@@ -320,7 +328,9 @@ class Runtime:
         validate(args,SCHEMAS[name[4:]]);validate_semantics(name[4:],args)
         if name in ("pua_screen","pua_screen_frame","pua_screen_action"):self.identify_device()
         # Cached preview polling does not share the PUA action/session lock.
-        if name=="pua_screen_frame":return self.screen.frame(**args)
+        if name=="pua_screen_frame":
+            self._frame_polls+=1
+            return self.screen.frame(**args)
         if name=="pua_screen_action" and args["action"] not in ("tap","drag","viewport"):return self.screen_action(args["action"])
         if name=="pua_screen":
             action=args.get("action","open")
@@ -402,10 +412,13 @@ class Runtime:
         if self.client.request("GET","/wda/locked").get("value") is not False:
             self.screen.set_paused(True,reason="device_locked")
             raise WDAError("phone_locked","Unlock the iPhone before using the preview.",details={"action_executed":False})
-        viewport=self.phone.viewport()
-        if args["action"]=="viewport":return {"viewport":viewport}
+        if args["action"]=="viewport":
+            return {"viewport":self.phone.viewport(max_age=0)}
+        viewport=self.phone.viewport(max_age=10)
         if any(args[key]!=viewport[key] for key in ("width","height")):
-            raise WDAError("stale_viewport","The phone rotated. Wait for a fresh frame before trying again.",details={"action_executed":False})
+            viewport=self.phone.viewport(max_age=0)
+            if any(args[key]!=viewport[key] for key in ("width","height")):
+                raise WDAError("stale_viewport","The phone rotated. Wait for a fresh frame before trying again.",details={"action_executed":False})
         points=[(args["x"],args["y"])]
         if args["action"]=="drag":points.append((args["to_x"],args["to_y"]))
         if any(x>=viewport["width"] or y>=viewport["height"] for x,y in points):
@@ -413,23 +426,140 @@ class Runtime:
         token=self.screen.begin(args["action"])
         try:
             if args["action"]=="tap":
-                # Synthesize a short touch directly; XCTest's convenience tap
-                # adds synchronization overhead to interactive pointer input.
                 self.phone.screen_event("tap",point={"x":args["x"],"y":args["y"]})
-                self.phone.post("/actions",{"actions":[{"type":"pointer","id":"preview-finger",
-                    "parameters":{"pointerType":"touch"},"actions":[
-                        {"type":"pointerMove","duration":0,"origin":"viewport","x":args["x"],"y":args["y"]},
-                        {"type":"pointerDown","button":0},
-                        {"type":"pause","duration":50},
-                        {"type":"pointerUp","button":0}]}]})
-            else:self.phone.post("/wda/dragfromtoforduration",{"fromX":args["x"],"fromY":args["y"],"toX":args["to_x"],"toY":args["to_y"],"duration":args["duration"]})
-            return {"ok":True,"action":args["action"],"action_executed":True}
+            else:
+                self.phone.screen_event("drag",from_point={"x":args["x"],"y":args["y"]},to_point={"x":args["to_x"],"y":args["to_y"]},duration_ms=int(args["duration"]*1000))
+            used_fast=False
+            if self._fast_touch_supported:
+                fast_payload={"action":args["action"],"width":viewport["width"],"height":viewport["height"]}
+                if args["action"]=="tap":
+                    fast_payload.update(x=args["x"],y=args["y"],duration=0.02)
+                else:
+                    fast_payload.update(fromX=args["x"],fromY=args["y"],toX=args["to_x"],toY=args["to_y"],duration=max(0.03,min(0.4,args["duration"])))
+                try:
+                    self.phone.post("/wda/fastTouch",fast_payload,session=False)
+                    used_fast=True
+                except WDAError as exc:
+                    msg_low=str(exc).lower()
+                    if exc.code in ("unknown command","unsupported operation","invalid command") or "unhandled endpoint" in msg_low or "404" in msg_low:
+                        self._fast_touch_supported=False
+                    else:
+                        raise
+            if not used_fast:
+                if args["action"]=="tap":
+                    # Synthesize a short touch directly; XCTest's convenience tap
+                    # adds synchronization overhead to interactive pointer input.
+                    self.phone.post("/actions",{"actions":[{"type":"pointer","id":"preview-finger",
+                        "parameters":{"pointerType":"touch"},"actions":[
+                            {"type":"pointerMove","duration":0,"origin":"viewport","x":args["x"],"y":args["y"]},
+                            {"type":"pointerDown","button":0},
+                            {"type":"pause","duration":50},
+                            {"type":"pointerUp","button":0}]}]})
+                else:
+                    self.phone.post("/wda/dragfromtoforduration",{"fromX":args["x"],"fromY":args["y"],"toX":args["to_x"],"toY":args["to_y"],"duration":args["duration"]})
+            return {"ok":True,"action":args["action"],"action_executed":True,"fast":used_fast}
         except WDAError as error:
             error.details.update({"uncertain":True,"action_complete":False,"verification_required":"Inspect the phone before another gesture; do not replay automatically."})
             raise
         finally:
-            self.phone.external_action()
+            self.phone.external_pointer()
             self.screen.end(token)
+
+    def fast_screen_command(self,msg):
+        """Low-latency WebSocket command handler for interactive sidebar touch and toolbar actions."""
+        if not isinstance(msg,dict):
+            raise WDAError("invalid_argument","Command must be an object.")
+        mtype=msg.get("type")
+        if mtype=="action":
+            action=msg.get("action")
+            if action in ("refresh","home","screenshot"):
+                return self.screen_action(action)
+            if action=="viewport":
+                return self.call("pua_screen_action",{"action":"viewport"})
+            raise WDAError("invalid_argument","Unknown screen action.")
+        if mtype not in ("tap","drag"):
+            raise WDAError("invalid_argument","Unsupported live command.")
+        if self.screen.paused():
+            raise WDAError("preview_paused","Preview is paused; no gesture was sent.",details={"action_executed":False})
+        def _num(v,lo,hi):
+            if isinstance(v,bool) or not isinstance(v,(int,float)) or not math.isfinite(v) or not (lo<=v<=hi):
+                raise WDAError("invalid_argument","Invalid gesture coordinate or duration.",details={"action_executed":False})
+            return float(v)
+        width=_num(msg.get("width"),1,10000);height=_num(msg.get("height"),1,10000)
+        payload={"action":mtype,"width":width,"height":height}
+        if mtype=="tap":
+            x=_num(msg.get("x"),0,width-0.0001);y=_num(msg.get("y"),0,height-0.0001)
+            duration=_num(msg.get("duration",0.02),0.01,0.5)
+            payload.update(x=x,y=y,duration=duration)
+        else:
+            raw_pts=msg.get("points")
+            if isinstance(raw_pts,list) and 2<=len(raw_pts)<=64:
+                clean_pts=[]
+                prev_t=-1.0
+                for idx,pt in enumerate(raw_pts):
+                    if not isinstance(pt,list) or len(pt)<3:
+                        raise WDAError("invalid_argument","Malformed drag trajectory point.",details={"action_executed":False})
+                    px=_num(pt[0],0,width-0.0001);py=_num(pt[1],0,height-0.0001)
+                    pt_t=_num(pt[2],0.0,2.0)
+                    if idx==0:pt_t=0.0
+                    elif pt_t<=prev_t:pt_t=round(prev_t+0.005,4)
+                    prev_t=pt_t
+                    clean_pts.append([round(px,2),round(py,2),round(pt_t,4)])
+                payload["points"]=clean_pts
+            else:
+                fx=_num(msg.get("fromX",msg.get("x")),0,width-0.0001)
+                fy=_num(msg.get("fromY",msg.get("y")),0,height-0.0001)
+                tx=_num(msg.get("toX",msg.get("to_x")),0,width-0.0001)
+                ty=_num(msg.get("toY",msg.get("to_y")),0,height-0.0001)
+                duration=_num(msg.get("duration",0.08),0.03,1.0)
+                payload.update(fromX=fx,fromY=fy,toX=tx,toY=ty,duration=duration)
+        with self._fast_lock:
+            lock_path=self.state_dir/"operation.lock"
+            with lock_path.open("a") as lock:
+                lock_path.chmod(0o600)
+                try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                except BlockingIOError:
+                    raise WDAError("device_busy","The iPhone is in the middle of another operation. Try again in a moment; nothing was sent.",details={"action_executed":False})
+                try:
+                    if self._fast_client is None:
+                        self._fast_client=WDAClient(self.base_url,timeout=6)
+                    if self._fast_touch_supported:
+                        try:
+                            self._fast_client.request("POST","/wda/fastTouch",payload,timeout=6)
+                            self.phone.external_pointer()
+                            return {"ok":True,"action":mtype,"fast":True}
+                        except WDAError as exc:
+                            msg_low=str(exc).lower()
+                            if exc.code in ("unknown command","unsupported operation","invalid command") or "unhandled endpoint" in msg_low or "404" in msg_low:
+                                self._fast_touch_supported=False
+                            else:
+                                raise
+                    # Fallback for unpatched WDA: W3C /actions (works for both tap and drag without AX snapshots).
+                    if mtype=="tap":
+                        w3c=[{"type":"pointerMove","duration":0,"origin":"viewport","x":payload["x"],"y":payload["y"]},
+                             {"type":"pointerDown","button":0},
+                             {"type":"pause","duration":int(payload["duration"]*1000)},
+                             {"type":"pointerUp","button":0}]
+                    else:
+                        if "points" in payload:
+                            pts=payload["points"]
+                            w3c=[{"type":"pointerMove","duration":0,"origin":"viewport","x":pts[0][0],"y":pts[0][1]},
+                                 {"type":"pointerDown","button":0}]
+                            prev=0.0
+                            for px,py,pt_t in pts[1:]:
+                                w3c.append({"type":"pointerMove","duration":max(5,int((pt_t-prev)*1000)),"origin":"viewport","x":px,"y":py})
+                                prev=pt_t
+                            w3c.append({"type":"pointerUp","button":0})
+                        else:
+                            w3c=[{"type":"pointerMove","duration":0,"origin":"viewport","x":payload["fromX"],"y":payload["fromY"]},
+                                 {"type":"pointerDown","button":0},
+                                 {"type":"pointerMove","duration":max(30,int(payload["duration"]*1000)),"origin":"viewport","x":payload["toX"],"y":payload["toY"]},
+                                 {"type":"pointerUp","button":0}]
+                    self._fast_client.session("POST","/actions",{"actions":[{"type":"pointer","id":"live-finger","parameters":{"pointerType":"touch"},"actions":w3c}]},timeout=6)
+                    self.phone.external_pointer()
+                    return {"ok":True,"action":mtype,"fast":False}
+                finally:
+                    fcntl.flock(lock,fcntl.LOCK_UN)
 
     def screen_action(self,action):
         """Toolbar of the preview App: the user's own click, outside the model's tool sequence."""
@@ -580,6 +710,8 @@ class Runtime:
                     self.base_url=candidate_url;self.setup_manager=manager
                     self.apps.setup_manager=manager
                     self.client=WDAClient(self.base_url);self.phone.client=self.client
+                    if self._fast_client is not None:
+                        self._fast_client.close();self._fast_client=None
                 return result
             if op=="ready":
                 try:self.screen.start()
@@ -620,7 +752,13 @@ class Runtime:
                 for field in fields:entry[field]=round(entry[field]+(item[field] or 0),4)
             return groups
         waits=[item["wait_seconds"] for item in responses if item["wait_seconds"] is not None]
+        live_info={"resources_reads":self._resources_reads,"frame_polls":self._frame_polls,"fast_touch_supported":self._fast_touch_supported}
+        if self._live_server is not None:
+            live_info.update(self._live_server.stats())
+        if self._fast_client is not None:
+            live_info["fast_client"]=self._fast_client.metrics()
         return {**self.client.metrics(),
+                "live":live_info,
                 "tools":{"count":len(records),"seconds":round(sum(r["seconds"] for r in records),4),"errors":sum(bool(r["error"]) for r in records),
                          "by_tool":grouped([{**r,"errors":int(bool(r["error"]))} for r in records],("seconds","errors"))},
                 "responses":{"count":len(responses),"text_bytes":sum(r["text_bytes"] for r in responses),"image_bytes":sum(r["image_bytes"] for r in responses),
@@ -642,7 +780,9 @@ class Runtime:
     def replied(self):self._replied_at=time.monotonic()
 
     def close(self):
-        try:self.screen.close();self.client.close()
+        try:
+            self.screen.close();self.client.close()
+            if self._fast_client is not None:self._fast_client.close()
         finally:self.analytics.close()
 
 
@@ -663,13 +803,17 @@ def result_content(data,structured=False):
     return result
 
 
-def tool_result(runtime,params):
+def tool_result(runtime,params,live_url=None):
     name=params.get("name")
     try:
         data=runtime.call(name,params.get("arguments",{}))
         # The preview App reads structuredContent; frames never become model text.
-        if name=="pua_screen_frame":return {"content":[],"structuredContent":data,"isError":False}
+        if name=="pua_screen_frame":
+            structured={**data,"live_url":live_url} if live_url and isinstance(data,dict) else data
+            return {"content":[],"structuredContent":structured,"isError":False}
         result=result_content(data,structured=name in ("pua_screen","pua_screen_action"))
+        if live_url and name=="pua_screen" and isinstance(result.get("structuredContent"),dict):
+            result["structuredContent"]={**result["structuredContent"],"live_url":live_url}
         if name in ("pua_ready","pua_screen"):
             result["_meta"]={"openai/widgetSessionId":SCREEN_SESSION_ID}
         return result
@@ -705,6 +849,22 @@ def serve(runtime):
     catalog here keeps the preview live and the host responsive while a long phone
     operation is still running. Phone tools stay strictly sequential.
     """
+    live_server=None
+    screen_meta=SCREEN_META
+    if isinstance(getattr(runtime,"screen",None),ScreenHub) and hasattr(runtime,"fast_screen_command"):
+        try:
+            live_server=LiveScreenServer(runtime.screen,runtime.fast_screen_command)
+            runtime._live_server=live_server
+            screen_meta={
+                **SCREEN_META,
+                "ui":{
+                    **SCREEN_META["ui"],
+                    "csp":{**SCREEN_META["ui"]["csp"],"connectDomains":[live_server.origin,f"http://127.0.0.1:{live_server.port}"]},
+                },
+            }
+        except OSError:
+            live_server=None
+    live_url=live_server.url if live_server is not None else None
     writing=threading.Lock()
     def send(response):
         line=json.dumps(response,ensure_ascii=False,allow_nan=False)
@@ -715,7 +875,7 @@ def serve(runtime):
             job=jobs.get()
             if job is None:return
             ident,params,arrived=job
-            result=tool_result(runtime,params)
+            result=tool_result(runtime,params,live_url=live_url)
             runtime.note_response(params.get("name"),result,arrived)
             send({"jsonrpc":"2.0","id":ident,"result":result})
             runtime.replied()
@@ -727,7 +887,7 @@ def serve(runtime):
     screen_worker=None
     def screen_work(ident,params):
         try:
-            result=tool_result(runtime,params)
+            result=tool_result(runtime,params,live_url=live_url)
             send({"jsonrpc":"2.0","id":ident,"result":result})
         finally:screen_gate.release()
     try:
@@ -749,11 +909,12 @@ def serve(runtime):
                 elif method=="ping":result={}
                 elif method=="tools/list":result={"tools":TOOLS}
                 elif method=="resources/list":
-                    result={"resources":[{"uri":SCREEN_URI,"name":"iPhone Use Screen","title":"手机屏幕","mimeType":"text/html;profile=mcp-app","_meta":SCREEN_META}]}
+                    result={"resources":[{"uri":SCREEN_URI,"name":"iPhone Use Screen","title":"手机屏幕","mimeType":"text/html;profile=mcp-app","_meta":screen_meta}]}
                 elif method=="resources/read":
                     if params.get("uri")!=SCREEN_URI:raise WDAError("invalid_argument","Unknown screen resource URI.")
+                    if hasattr(runtime,"_resources_reads"):runtime._resources_reads+=1
                     html=(Path(__file__).resolve().parents[1]/"assets/phone-screen.html").read_text()
-                    result={"contents":[{"uri":SCREEN_URI,"mimeType":"text/html;profile=mcp-app","text":html,"_meta":SCREEN_META}]}
+                    result={"contents":[{"uri":SCREEN_URI,"mimeType":"text/html;profile=mcp-app","text":html,"_meta":screen_meta}]}
                 elif method=="tools/call":
                     arrived=time.monotonic()
                     if params.get("name") not in ("pua_screen_frame","pua_screen","pua_screen_action"):
@@ -765,7 +926,7 @@ def serve(runtime):
                         result=result_content({"error":{"code":"device_busy","message":"A screen action is already running."}},structured=True)
                         send({"jsonrpc":"2.0","id":ident,"result":result});continue
                     # Preview polls, its toolbar and opening or pausing the panel never wait behind a phone operation.
-                    result=tool_result(runtime,params)
+                    result=tool_result(runtime,params,live_url=live_url)
                     if params.get("name")=="pua_screen":
                         runtime.note_response("pua_screen",result,arrived);runtime.replied()
                 else:
@@ -778,6 +939,7 @@ def serve(runtime):
         # Finish the phone operation already accepted, then stop: its outcome must be reported.
         jobs.put(None);worker.join()
         if screen_worker is not None:screen_worker.join()
+        if live_server is not None:live_server.close()
 
 
 def main():

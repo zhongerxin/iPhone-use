@@ -32,6 +32,10 @@ WDA_COMMIT = "d17782422d55ff1e5e0ceb74eb1fd509cc0c35b6"
 WDA_VERSION = "16.14.0"
 WDA_REPOSITORY = "https://github.com/appium/WebDriverAgent.git"
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
+WDA_FAST_PATCH = PLUGIN_ROOT / "server/wda_fast.patch"
+WDA_ALLOWED_PATCH_DIGESTS = frozenset({
+    "61473b054503c5ebffa03632a6c82f07c90c63a539884d5405e95b8aea75658b",
+})
 DEFAULT_STATE = Path.home() / ".local/share/iphone-use"
 
 
@@ -184,8 +188,13 @@ class SetupManager:
         if not revision["ok"] or revision["stdout"].strip() != WDA_COMMIT:
             raise ValueError(f"WDA source must be pinned to {WDA_VERSION} ({WDA_COMMIT}); existing checkouts are never changed automatically.")
         dirty = _run(["git", "-C", str(source), "status", "--porcelain", "--untracked-files=no"])
-        if not dirty["ok"] or dirty["stdout"].strip():
+        if not dirty["ok"]:
             raise ValueError("Pinned WDA source has tracked changes. Use fetch for a clean isolated checkout; existing work is preserved.")
+        if dirty["stdout"].strip():
+            diff = _run(["git", "-C", str(source), "diff", "--no-ext-diff"])
+            digest = hashlib.sha256(diff["stdout"].encode("utf-8")).hexdigest() if diff["ok"] else ""
+            if digest not in WDA_ALLOWED_PATCH_DIGESTS:
+                raise ValueError("Pinned WDA source has tracked changes. Use fetch for a clean isolated checkout; existing work is preserved.")
         return source
 
     @staticmethod
@@ -799,7 +808,14 @@ def _worker(state_dir, job_id, owner_token, base_url):
                     raise ValueError("Owned runtime checkout is modified or has a different origin. Preserve it and select a new external runtime state directory before fetching again.")
                 run(["git", "-C", str(source), "fetch", "--depth", "1", "origin", WDA_COMMIT])
                 run(["git", "-C", str(source), "checkout", "--detach", "FETCH_HEAD"])
-                manager._source({"source_dir": str(source)})
+            # Apply the audited fast-touch & 60fps MJPEG patch only inside this clean plugin-owned checkout.
+            if WDA_FAST_PATCH.is_file():
+                dirty = _run(["git", "-C", str(source), "status", "--porcelain", "--untracked-files=no"])
+                if dirty["ok"] and not dirty["stdout"].strip():
+                    check = _run(["git", "-C", str(source), "apply", "--check", str(WDA_FAST_PATCH)])
+                    if check["ok"]:
+                        run(["git", "-C", str(source), "apply", str(WDA_FAST_PATCH)])
+            manager._source({"source_dir": str(source)})
             job["source_dir"] = str(source)
         elif action in {"build", "start", "recover"}:
             manager._validate_config(config)

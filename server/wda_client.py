@@ -11,6 +11,7 @@ from urllib.parse import urlsplit
 # separate rect and type reads. Both keys are handled by the pinned WDA's settings.
 ELEMENT_RESPONSE_ATTRIBUTES = "type,label,rect,enabled,attribute/name,attribute/value"
 SESSION_SETTINGS = {"waitForIdleTimeout": 0, "animationCoolOffTimeout": 0,
+                    "mjpegServerFramerate": 60,
                     "snapshotMaxDepth": 50, "snapshotMaxChildren": 2147483647,
                     "shouldUseCompactResponses": False,
                     "elementResponseAttributes": ELEMENT_RESPONSE_ATTRIBUTES}
@@ -125,6 +126,10 @@ class WDAClient:
                 raise socket.timeout("PUA response deadline expired")
             if network_socket:
                 network_socket.settimeout(remaining)
+                try:
+                    network_socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                except OSError:
+                    pass
             response = self.connection.getresponse()
             status = response.status
             # read1 returns available buffered bytes instead of waiting for a full
